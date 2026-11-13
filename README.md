@@ -28,6 +28,8 @@
 - **当前最强可用模型仍为 `stn2` + `--temp 0.5`；最佳未采纳配置仍是 R43（−0.2495，1.91σ）**。
 - **新增工具**：`tools/ext_compare.py`（候选 vs 基线双侧合并、SE_diff、2σ 与 −0.22 双判据）；
   `tools/ext_report.py` 只能算单组，**不要再把两侧文件喂进同一个调用**。
+  `tools/audit_ext_counters.py` 从结果行抓开关计数器，可在任何外部臂结束时验收配置是否真生效
+  （R43/R45/R55/R56/R61 全部复核通过，只有 R62 v1 被抓出全 0）。
 - **仍待用户裁决**：仅剩 ② R63 云 GPU 预算；另若 R62 跑满后「2σ」与「−0.22」只过一条，
   按 GOAL §1 停点提请裁决，不自行挪门柱。
 
@@ -485,8 +487,12 @@ include/texas/
   slumbot.hpp   Slumbot API 客户端、全下 EV 调整、承诺审计
 src/            对应实现
 tests/          test_main.cpp（54873 条断言）
-tools/          fastloop.sh（分钟级面板）、ext_report.py / ext_power.py / badfold_diag.py（离线判读）、
-                range_dataset.cpp / range_train.py / range_ev.py（R10 监督范围头）
+tools/          fastloop.sh（分钟级面板）、ext_report.py（单组判读）、
+                ext_compare.py（候选 vs 基线双侧 2σ 裁决，**扩样臂必须用这个**）、
+                audit_ext_counters.py（外部臂开关计数器验收，抓静默配置失效）、
+                ext_power.py / badfold_diag.py（离线判读）、
+                range_dataset.cpp / range_train.py / range_ev.py（R10 监督范围头）、
+                r62_resume.plist（长时外部链条的 launchd 托管模板）
 docs/           GOAL.md（自治循环状态机）、ITERATION_LEDGER.md（逐轮账本）、
                 DEEP_CFR_FEASIBILITY.md（追赶 Slumbot 的三条路线与云成本）、
                 RULES.md（规则与 ACPC 对账）、CFR_BLUEPRINT_PLAN.md / ROBOPOKER_CFR_NOTES.md（已关闭路线存档）
