@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  R62 扩样链条的 launchd 托管（2026-11-13）。
+
+  背景：nohup / 受管后台任务启动的长链条已三次被外部回收（R43 首启、R56 首启、
+  R62 resume v2 的 19:24），均无崩溃报告、无睡眠事件。改由 launchd 托管，
+  进程被杀时按 KeepAlive 自动重入；脚本本身幂等（跳过已完成段），重入安全。
+
+  plist 放在项目目录而非 ~/Library/LaunchAgents：bootstrap 到 gui domain 后
+  只在本次登录有效，机器重启不会自动复活，也不会在用户机器上留下常驻服务。
+
+  加载：launchctl bootstrap gui/$(id -u) tools/r62_resume.plist
+  卸载：launchctl bootout  gui/$(id -u)/com.perfecttexas.r62resume3
+  状态：launchctl list | grep r62resume3
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.perfecttexas.r62resume3</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>/Users/mingming/models/r62_resume3.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/mingming/project/PerfectTexasCPP</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/mingming/models/r62_launchd.out</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/mingming/models/r62_launchd.err</string>
+</dict>
+</plist>
