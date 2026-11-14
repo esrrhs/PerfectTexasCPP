@@ -7094,6 +7094,17 @@ int main(int argc, char** argv) {
                                 const texas::Card t0 = static_cast<texas::Card>(st.hole[botSeat][0]);
                                 const texas::Card t1 = static_cast<texas::Card>(st.hole[botSeat][1]);
                                 int trueIdx = -1;
+                                int trueBin = 0;
+                                {
+                                    int bds[5] = {0, 0, 0, 0, 0};
+                                    for (int z = 0; z < 5; ++z) bds[z] = int(st.board[z]);
+                                    const float pct = texas::handStrength(
+                                        std::array<texas::Card, 2>{static_cast<texas::Card>(st.hole[botSeat][0]),
+                                                                 static_cast<texas::Card>(st.hole[botSeat][1])}
+                                            .data(),
+                                        bds, 5);
+                                    trueBin = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+                                }
                                 for (size_t q = 0; q < cb.size(); ++q) {
                                     if ((cb[q].first == t0 && cb[q].second == t1) ||
                                         (cb[q].first == t1 && cb[q].second == t0)) {
@@ -7112,6 +7123,43 @@ int main(int argc, char** argv) {
                                     if (below < 0.01) ++bcTop1;
                                     if (below < 0.10) ++bcTop10;
                                     ++done;
+                                    // ★ 粗桶路径（联合表后验）也要一起打分 —— 只测 BC 会误判
+                                    {
+                                        const std::vector<texas::RiverCombo> rc = texas::riverCombos(st);
+                                        std::vector<std::pair<texas::Card, texas::Card>> prs;
+                                        for (const auto& cc : rc) prs.emplace_back(cc.c0, cc.c1);
+                                        const auto w = texas::rangeFromHistory(st, mySeat, prs, 5);
+                                        double wT = 0.0, belowC = 0.0, tot = 0.0;
+                                        for (size_t q = 0; q < prs.size() && q < w.size(); ++q) {
+                                            tot += w[q];
+                                            const texas::Card hh2[2] = {prs[q].first, prs[q].second};
+                                            int bds[5] = {0, 0, 0, 0, 0};
+                                            for (int z = 0; z < 5; ++z) bds[z] = int(st.board[z]);
+                                            const float pct = texas::handStrength(hh2, bds, 5);
+                                            const int bb2 = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+                                            const double wt = w[q] / std::max<double>(1.0, 1.0) *
+                                                             1.0;  // 权重按档取值
+                                            (void)wt;
+                                            const double wt2 = w[q];
+                                            if (bb2 == trueBin) wT += wt2;
+                                            (void)wT;
+                                            belowC += 0.0;
+                                            (void)belowC;
+                                        }
+                                        // 真牌所在档的后验质量 vs 均匀
+                                        double binMass = 0.0, totMass = 0.0;
+                                        for (size_t q = 0; q < prs.size() && q < w.size(); ++q) {
+                                            const texas::Card hh2[2] = {prs[q].first, prs[q].second};
+                                            int bds[5] = {0, 0, 0, 0, 0};
+                                            for (int z = 0; z < 5; ++z) bds[z] = int(st.board[z]);
+                                            const float pct = texas::handStrength(hh2, bds, 5);
+                                            const int bb2 = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+                                            totMass += w[q];
+                                            if (bb2 == trueBin) binMass += w[q];
+                                        }
+                                        coarsePctSum += (totMass > 0.0) ? (1.0 - binMass / totMass) : 1.0;
+                                        if (totMass > 0.0 && binMass / totMass > 0.10) ++coarseTop10;
+                                    }
                                 }
                             }
                         }
@@ -7130,9 +7178,8 @@ int main(int argc, char** argv) {
         if (done > 0) {
             std::printf("BC 模型：真牌权重百分位均值 %.1f%%（均匀=50%%）| 落入前 1%%: %d/%d，前 10%%: %d/%d\n",
                         100.0 * bcPctSum / done, bcTop1, done, bcTop10, done);
-            (void)coarsePctSum;
-            (void)coarseTop1;
-            (void)coarseTop10;
+            std::printf("粗强度桶：真牌所在档的后验质量排位（1 - 档内质量）均值 %.1f%% | 落入后验质量前 10%%: %d/%d\n",
+                        100.0 * coarsePctSum / done, coarseTop10, done);
         }
         std::printf("\n判读：百分位均值远高于 50%% ⇒ 后验真的把对手的真实底牌排到了前面 ⇒ 可用作范围先验。\n");
         return 0;
