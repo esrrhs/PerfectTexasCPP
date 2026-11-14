@@ -41,6 +41,7 @@ add_library(perfecttexas_core STATIC
   src/blueprint.cpp
   src/blueprint_br.cpp
   src/bp_abstract.cpp
+  src/range_posterior.cpp
 )
 target_include_directories(perfecttexas_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include

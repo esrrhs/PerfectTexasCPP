@@ -39,6 +39,8 @@
 #include "texas/blueprint.hpp"
 #include "texas/blueprint_br.hpp"
 #include "texas/bp_abstract.hpp"
+#include "texas/range_posterior.hpp"
+#include "texas/rivercfr.hpp"
 
 namespace {
 
@@ -6722,6 +6724,254 @@ int cmdBpAbstractSelfcheck(int argc, char** argv) {
     return 0;
 }
 
+// 后验落在指定强度桶上的概率（用于看分布，均值会掩盖双峰）。
+static double rangeBinProb(const std::vector<float>& w, const texas::HUState& st,
+                           const std::vector<std::pair<texas::Card, texas::Card>>& combos,
+                           int bin) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < combos.size() && i < w.size(); ++i) {
+        if (w[i] <= 0.0f) continue;
+        const texas::Card hh2[2] = {combos[i].first, combos[i].second};
+        int bds[5] = {0, 0, 0, 0, 0};
+        for (int q = 0; q < st.boardN && q < 5; ++q) bds[q] = int(st.board[q]);
+        const float pct = texas::handStrength(hh2, bds, st.boardN);
+        const int b = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+        den += w[i];
+        if (b == bin) num += w[i];
+    }
+    return den > 0.0 ? num / den : 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// R64 M5 前提件：对手范围后验的机制自检
+//
+// 合成一个河牌局面，给对手不同类型的观测动作，检查范围后验的强度分布是否
+// 朝正确方向移动（对手下注 ⇒ 范围更强）。
+// 这是 robopoker「world(adapt_safe)」模式在我们这边的对应物。
+// ---------------------------------------------------------------------------
+int cmdRangePosterior(int argc, char** argv) {
+    const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+    const int nTrials = argInt(argc, argv, "--trials", 200);
+    texas::Rng rng(seed);
+
+    struct Case { const char* name; int kind; };
+    const Case cases[] = {
+        {"对手本街无动作（均匀）", -1},
+        {"对手过牌/跟注", 1},
+        {"对手下注/加注", 2},
+    };
+
+    std::printf("=== R64 对手范围后验自检（河牌，%d 次合成局面）===\n", nTrials);
+    std::printf("%-26s %10s %10s %10s\n", "观测", "强度均值", "强度标准差", "有效combo");
+    std::printf("%s\n", std::string(60, '-').c_str());
+    std::vector<double> binAcc(10, 0.0);
+    int curCase = -1;
+    int caseIdx = 0;
+    for (const auto& c : cases) {
+        double sumMean = 0.0, sumStd = 0.0;
+        long long eff = 0, trials = 0;
+        std::vector<double> binSum(10, 0.0);
+        for (int t = 0; t < nTrials; ++t) {
+            texas::HUState st;
+            // 合成：5 张公共牌 + 双方底牌
+            bool used[texas::kNumCards] = {false};
+            int picked = 0;
+            while (picked < 5) {
+                const int card = static_cast<int>(rng() % 52);
+                if (used[card]) continue;
+                used[card] = true;
+                st.board[picked++] = static_cast<uint8_t>(card);
+            }
+            st.boardN = 5;
+            for (int p = 0; p < 2; ++p) {
+                for (int j = 0; j < 2; ++j) {
+                    int card = static_cast<int>(rng() % 52);
+                    while (used[card]) card = static_cast<int>(rng() % 52);
+                    used[card] = true;
+                    st.hole[p][j] = static_cast<uint8_t>(card);
+                }
+            }
+            st.street = texas::ST_RIVER;
+            st.toAct = 0;
+            st.histLen = 0;
+            if (c.kind >= 0) {
+                st.hist[0].seat = 1;
+                st.hist[0].kind = (c.kind == 1) ? texas::MK_CHECK : texas::MK_RAISE;
+                st.hist[0].street = texas::ST_RIVER;
+                st.histLen = 1;
+            }
+            const std::vector<texas::RiverCombo> combos = texas::riverCombos(st);
+            std::vector<std::pair<texas::Card, texas::Card>> pairs;
+            pairs.reserve(combos.size());
+            for (const auto& cc : combos) pairs.emplace_back(cc.c0, cc.c1);
+            const auto w = texas::rangeFromHistory(st, 0, pairs, 5);
+            const auto stats = texas::rangeStats(w, st, 0, pairs, 5);
+            sumMean += stats.meanStrength;
+            sumStd += stats.stdStrength;
+            eff += stats.effectiveCombos;
+            ++trials;
+            // 后验在 10 个强度桶上的分布（均值会掩盖双峰，必须看分布）
+            for (int b = 0; b < 10; ++b) {
+                binSum[static_cast<size_t>(b)] += rangeBinProb(w, st, pairs, b);
+            }
+        }
+        if (trials) {
+            std::printf("%-26s %10.4f %10.4f %10lld\n", c.name, sumMean / trials, sumStd / trials,
+                        eff / trials);
+            std::printf("    后验按强度桶: ");
+            for (int b = 0; b < 10; ++b) {
+                std::printf("%5.3f ", binSum[static_cast<size_t>(b)] / trials);
+            }
+            std::printf("\n");
+        }
+        (void)curCase;
+        (void)caseIdx;
+    }
+    std::printf("\n判读：对手下注时的范围强度均值必须明显高于过牌时（Slumbot 的行为模型就是这么拟合的）。\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// R64 M5：重建「动作类型 × 强度桶」的**联合计数表**
+//
+// 为什么必须重建：`kOppDensity[street][kind][bin]` 是 **P(bin | street, kind)**，
+// 每一行按 kind 归一化 ⇒ 边缘 P(kind) 被抹掉 ⇒ **推不回后验需要的 P(kind | bin)**。
+// 而范围后验的贝叶斯更新要的正是 P(kind | bin)：
+//     P(bin | k1..kn) ∝ P(bin) · Π_i P(k_i | bin)
+// 两者互为条件，方向不能弄反 —— 这正是「对手下注 ⇒ 范围更强」信号的来源。
+//
+// 做法：回放外部评测 CSV（里面有 bot_hole = Slumbot 的真实底牌），
+// 每当 Slumbot 行动时，记 (街, 动作类型, 它的强度分位桶)。
+// 输出 C 头文件（计数），范围后验模块据此算 P(kind|bin) 与 P(bin)。
+// ---------------------------------------------------------------------------
+int cmdSlumbotJoint(int argc, char** argv) {
+    const std::vector<std::string> csvs = argValues(argc, argv, "--csv");
+    const std::string out = argStr(argc, argv, "--out", "");
+    if (csvs.empty() || out.empty()) {
+        std::printf("slumbot-joint 需要 --csv FILE（可重复）与 --out FILE\n");
+        return 1;
+    }
+    texas::Rng rng(20261107ULL);
+    long long counts[4][3][10] = {};
+    long long hands = 0, botActs = 0, byKind[4][3] = {};
+
+    for (const auto& path : csvs) {
+        std::ifstream in(path);
+        if (!in) {
+            std::printf("cannot open %s\n", path.c_str());
+            continue;
+        }
+        std::string line;
+        std::getline(in, line);
+        while (std::getline(in, line)) {
+            const auto f = splitCsvLine(line);
+            if (f.size() < 10 || f[6].empty()) continue;
+            const int clientPos = std::atoi(f[1].c_str());
+            const int mySeat = (clientPos == 0) ? 1 : 0;
+            const int botSeat = 1 - mySeat;
+            const auto hole = splitWs(f[7]);
+            const auto bot = splitWs(f[8]);
+            const auto board = splitWs(f[9]);
+            if (hole.size() < 2 || bot.size() < 2) continue;
+            texas::Card mine[2] = {texas::parseCard(hole[0].c_str()),
+                                   texas::parseCard(hole[1].c_str())};
+            texas::Card theirs[2] = {texas::parseCard(bot[0].c_str()),
+                                     texas::parseCard(bot[1].c_str())};
+            texas::Card bd[5] = {0, 0, 0, 0, 0};
+            bool ok = mine[0] >= 0 && mine[1] >= 0 && theirs[0] >= 0 && theirs[1] >= 0;
+            for (size_t k = 0; ok && k < board.size() && k < 5; ++k) {
+                bd[k] = texas::parseCard(board[k].c_str());
+                ok = bd[k] >= 0;
+            }
+            if (!ok) continue;
+            texas::HUState st = (clientPos == 0) ? texas::makeState(theirs, mine, bd, 0)
+                                                 : texas::makeState(mine, theirs, bd, 0);
+            ++hands;
+            const std::string& action = f[6];
+            size_t i = 0;
+            while (i < action.size()) {
+                const char c = action[i++];
+                if (c == '/') continue;
+                texas::Move m{};
+                if (c == 'k') {
+                    m.kind = texas::MK_CHECK;
+                    m.to = st.contrib[st.toAct];
+                } else if (c == 'c') {
+                    m.kind = texas::MK_CALL;
+                    m.to = st.contrib[1 - st.toAct];
+                } else if (c == 'f') {
+                    m.kind = texas::MK_FOLD;
+                    m.to = st.contrib[st.toAct];
+                } else if (c == 'b') {
+                    int v = 0;
+                    const size_t start = i;
+                    while (i < action.size() && action[i] >= '0' && action[i] <= '9') {
+                        v = v * 10 + (action[i] - '0');
+                        ++i;
+                    }
+                    if (i == start) break;
+                    m.kind = texas::MK_RAISE;
+                    m.to = static_cast<int16_t>(v);
+                } else {
+                    break;
+                }
+                if (st.toAct == botSeat) {
+                    const int stt = std::min<int>(3, std::max<int>(0, st.street));
+                    int kind;
+                    if (m.kind == texas::MK_FOLD) kind = 0;
+                    else if (m.kind == texas::MK_CHECK || m.kind == texas::MK_CALL) kind = 1;
+                    else kind = 2;
+                    const texas::Card bb[2] = {static_cast<texas::Card>(st.hole[botSeat][0]),
+                                               static_cast<texas::Card>(st.hole[botSeat][1])};
+                    int bi[5] = {0, 0, 0, 0, 0};
+                    for (int q = 0; q < st.boardN && q < 5; ++q) bi[q] = int(st.board[q]);
+                    const float pct = texas::handStrength(bb, bi, st.boardN);
+                    const int bin = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+                    ++counts[stt][kind][bin];
+                    ++byKind[stt][kind];
+                    ++botActs;
+                }
+                texas::applyMove(st, m, rng);
+                if (st.finished) break;
+            }
+        }
+    }
+    std::printf("slumbot-joint: %zu 文件 | %lld 手 | Slumbot 动作 %lld\n", csvs.size(), hands,
+                botActs);
+    for (int st = 0; st < 4; ++st) {
+        for (int k = 0; k < 3; ++k) {
+            std::printf("  street %d kind %d: n=%lld\n", st, k, byKind[st][k]);
+        }
+    }
+    FILE* fo = std::fopen(out.c_str(), "w");
+    if (!fo) {
+        std::printf("!! 写不了 %s\n", out.c_str());
+        return 1;
+    }
+    std::fprintf(fo,
+                 "// R64 M5：Slumbot「动作类型 × 强度分位桶」的**联合计数**，由\n"
+                 "// `slumbot-joint` 从外部评测日志回放生成（%lld 手 / %lld 个 Slumbot 动作）。\n"
+                 "// 旧的 kOppDensity 是 P(bin|kind)（按 kind 归一化），推不出后验需要的 P(kind|bin)；\n"
+                 "// 这里保留原始计数，两种条件分布都能算。\n"
+                 "static const long long kOppJoint[4][3][10] = {\n",
+                 hands, botActs);
+    for (int st = 0; st < 4; ++st) {
+        std::fprintf(fo, "  {\n");
+        for (int k = 0; k < 3; ++k) {
+            std::fprintf(fo, "    {");
+            for (int b = 0; b < 10; ++b) {
+                std::fprintf(fo, "%lld%s", counts[st][k][b], b == 9 ? "" : ", ");
+            }
+            std::fprintf(fo, "},  // street %d kind %d (n=%lld)\n", st, k, byKind[st][k]);
+        }
+        std::fprintf(fo, "  },\n");
+    }
+    std::fprintf(fo, "};\n");
+    std::fclose(fo);
+    std::printf("  联合计数已写入 %s\n", out.c_str());
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "help";
     if (cmd == "train") return cmdTrain(argc, argv);
@@ -6755,6 +7005,8 @@ int main(int argc, char** argv) {
     if (cmd == "bp-abstract-build") return cmdBpAbstractBuild(argc, argv);
     if (cmd == "bp-abstract-eval") return cmdBpAbstractEval(argc, argv);
     if (cmd == "bp-abstract-selfcheck") return cmdBpAbstractSelfcheck(argc, argv);
+    if (cmd == "range-posterior") return cmdRangePosterior(argc, argv);
+    if (cmd == "slumbot-joint") return cmdSlumbotJoint(argc, argv);
     usage();
     return 0;
 }
