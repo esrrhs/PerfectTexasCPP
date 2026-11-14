@@ -37,6 +37,7 @@
 #include "texas/slumbot.hpp"
 #include "texas/blueprint.hpp"
 #include "texas/blueprint_br.hpp"
+#include "texas/bp_abstract.hpp"
 
 namespace {
 
@@ -5654,6 +5655,206 @@ int cmdBlueprintEval(int argc, char** argv) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------
+// R64 路线 C：potential-aware 抽象探针
+//
+// 目的：在动手写 EMD k-means 与查表之前，先验证路线 C 的**核心前提**是否成立——
+// 「下一街抽象桶上的分布」这个特征空间，与现有的「当前强度分位」是不是两个
+// 真正不同的东西。如果两者几乎等价，potentially-aware 重构就买不到任何信息，
+// 整条路线 C 应当当场判死，而不是先写 1000 行再发现。
+//
+// 判据：把样本手牌按不同方式分桶后，量「同桶内两副手的后续街势能分布」的
+// 平均 Wasserstein-1 距离（越小 = 同桶手牌的后续命运越一致 = 桶越好）：
+//   (A) 按当前强度分位等质量分桶  ← 现状（我们的抽象）
+//   (B) 按势能均值分桶            ← 只用一阶矩
+//   (C) 按 W1 空间 k-means 聚类    ← robopoker 式（分布形状）
+//   (D) 随机配对                  ← 噪声地板
+// 若 (C) 明显小于 (A)，说明分布形状携带了强度分位没有的信息 → 路线值得继续。
+// ---------------------------------------------------------------------------
+int cmdBpAbstractProbe(int argc, char** argv) {
+    const int nHands = argInt(argc, argv, "--hands", 4000);
+    const int bins = argInt(argc, argv, "--bins", 10);
+    const int kmeansIters = argInt(argc, argv, "--kmeans-iters", 25);
+    const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+    if (nHands < 100 || bins < 2) {
+        std::printf("!! --hands >= 100, --bins >= 2\n");
+        return 1;
+    }
+
+    texas::StrengthModel& sm = texas::StrengthModel::instance();
+    texas::Rng rng(seed);
+
+    struct Sample {
+        std::array<int, texas::kRiverAxisBins> hist;
+        double strength = 0.0;  // 当前 6 张 strength 分位（现状抽象用的特征）
+        double potential = 0.0; // 河牌势能均值（一阶矩）
+    };
+    std::vector<Sample> samples;
+    samples.reserve(static_cast<size_t>(nHands));
+
+    for (int i = 0; i < nHands; ++i) {
+        // 采样一副转牌手：6 张已知牌（hole2 + board4）
+        texas::Card cards[6];
+        int picked = 0;
+        while (picked < 6) {
+            const texas::Card c = static_cast<texas::Card>(rng() % 52);
+            bool dup = false;
+            for (int j = 0; j < picked; ++j) {
+                if (cards[j] == c) { dup = true; break; }
+            }
+            if (!dup) cards[picked++] = c;
+        }
+        texas::Card hole[2] = {cards[0], cards[1]};
+        texas::Card board4[4] = {cards[2], cards[3], cards[4], cards[5]};
+
+        Sample s;
+        s.hist = texas::turnPotentialHist(sm, hole, board4);
+        s.strength = sm.postflopPercentile(hole, board4, 4);
+        double sd = 0.0;
+        texas::histMoments(s.hist, &s.potential, &sd);
+        samples.push_back(std::move(s));
+    }
+
+    // ---- 1) 两个特征的秩相关 ----
+    auto pearson = [&](const std::vector<double>& x, const std::vector<double>& y) {
+        const size_t n = x.size();
+        double mx = 0, my = 0;
+        for (size_t i = 0; i < n; ++i) { mx += x[i]; my += y[i]; }
+        mx /= n; my /= n;
+        double sxy = 0, sxx = 0, syy = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const double dx = x[i] - mx, dy = y[i] - my;
+            sxy += dx * dy; sxx += dx * dx; syy += dy * dy;
+        }
+        return sxy / std::sqrt(sxx * syy + 1e-12);
+    };
+    std::vector<double> vs(nHands), vp(nHands);
+    for (int i = 0; i < nHands; ++i) { vs[i] = samples[i].strength; vp[i] = samples[i].potential; }
+    std::printf("=== R64 potential-aware 探针 ===\n");
+    std::printf("样本 %d 副转牌手 | 河牌轴 %d 档 | 聚类 %d 簇 × %d 轮 | seed %llu\n",
+                nHands, texas::kRiverAxisBins, bins, kmeansIters,
+                static_cast<unsigned long long>(seed));
+    std::printf("\n[1] 特征相关：corr(当前强度分位, 势能均值) = %+.4f\n",
+                pearson(vs, vp));
+
+    // ---- 2) 分桶 + 同桶内平均 W1 ----
+    // (A) 按 strength 等质量分桶；(B) 按 potential 等质量分桶
+    auto withinW1 = [&](const std::vector<double>& key) {
+        std::vector<int> order(nHands);
+        for (int i = 0; i < nHands; ++i) order[i] = i;
+        std::sort(order.begin(), order.end(),
+                  [&](int a, int b) { return key[a] < key[b]; });
+        std::vector<std::vector<int>> groups(static_cast<size_t>(bins));
+        for (int i = 0; i < nHands; ++i) {
+            int b = static_cast<int>(static_cast<long long>(i) * bins / nHands);
+            if (b >= bins) b = bins - 1;
+            groups[static_cast<size_t>(b)].push_back(order[i]);
+        }
+        double sum = 0.0; long long cnt = 0;
+        for (const auto& g : groups) {
+            for (size_t i = 0; i < g.size(); ++i) {
+                for (size_t j = i + 1; j < g.size(); ++j) {
+                    sum += texas::wasserstein1(samples[g[i]].hist, samples[g[j]].hist);
+                    ++cnt;
+                }
+            }
+        }
+        return cnt ? sum / static_cast<double>(cnt) : 0.0;
+    };
+    const double wA = withinW1(vs);
+    const double wB = withinW1(vp);
+
+    // (C) W1 空间 k-means（v1 质心取成员直方图的逐元素均值，近似 Fréchet 中心）
+    std::vector<std::array<int, texas::kRiverAxisBins>> cent(static_cast<size_t>(bins));
+    {
+        // k-means++ 初始化：用势能均值作一维代理做最远点采样
+        std::vector<int> pick;
+        pick.push_back(static_cast<int>(rng() % nHands));
+        while (static_cast<int>(pick.size()) < bins) {
+            double best = -1.0; int bestI = 0;
+            for (int i = 0; i < nHands; ++i) {
+                double dmin = 1e18;
+                for (int p : pick) dmin = std::min(dmin, texas::wasserstein1(samples[i].hist, samples[p].hist));
+                if (dmin > best) { best = dmin; bestI = i; }
+            }
+            pick.push_back(bestI);
+        }
+        for (int k = 0; k < bins; ++k) cent[static_cast<size_t>(k)] = samples[pick[k]].hist;
+    }
+    std::vector<int> assign(static_cast<size_t>(nHands), 0);
+    for (int it = 0; it < kmeansIters; ++it) {
+        for (int i = 0; i < nHands; ++i) {
+            double best = 1e18; int bi = 0;
+            for (int k = 0; k < bins; ++k) {
+                const double d = texas::wasserstein1(samples[i].hist, cent[static_cast<size_t>(k)]);
+                if (d < best) { best = d; bi = k; }
+            }
+            assign[static_cast<size_t>(i)] = bi;
+        }
+        std::vector<std::array<double, texas::kRiverAxisBins>> acc(static_cast<size_t>(bins));        std::vector<long long> cnt(static_cast<size_t>(bins), 0);
+        for (auto& a : acc) a.fill(0.0);
+        for (int i = 0; i < nHands; ++i) {
+            auto& a = acc[static_cast<size_t>(assign[static_cast<size_t>(i)])];
+            for (int b = 0; b < texas::kRiverAxisBins; ++b) a[static_cast<size_t>(b)] += samples[i].hist[static_cast<size_t>(b)];
+            ++cnt[static_cast<size_t>(assign[static_cast<size_t>(i)])];
+        }
+        for (int k = 0; k < bins; ++k) {
+            if (cnt[static_cast<size_t>(k)] == 0) continue;
+            auto& c = cent[static_cast<size_t>(k)];
+            for (int b = 0; b < texas::kRiverAxisBins; ++b) {
+                c[static_cast<size_t>(b)] =
+                    static_cast<int>(acc[static_cast<size_t>(k)][static_cast<size_t>(b)] /
+                                     static_cast<double>(cnt[static_cast<size_t>(k)]) + 0.5);
+            }
+        }
+    }
+    double wCsum = 0.0; long long wCcnt = 0;
+    {
+        std::vector<std::vector<int>> groups(static_cast<size_t>(bins));
+        for (int i = 0; i < nHands; ++i) groups[static_cast<size_t>(assign[static_cast<size_t>(i)])].push_back(i);
+        for (const auto& g : groups) {
+            for (size_t i = 0; i < g.size(); ++i) {
+                for (size_t j = i + 1; j < g.size(); ++j) {
+                    wCsum += texas::wasserstein1(samples[g[i]].hist, samples[g[j]].hist);
+                    ++wCcnt;
+                }
+            }
+        }
+    }
+    const double wC = wCcnt ? wCsum / static_cast<double>(wCcnt) : 0.0;
+
+    // (D) 随机配对地板
+    double wDsum = 0.0; long long wDcnt = 0;
+    for (int i = 0; i < nHands; ++i) {
+        const int j = static_cast<int>(rng() % nHands);
+        if (i == j) continue;
+        wDsum += texas::wasserstein1(samples[static_cast<size_t>(i)].hist, samples[static_cast<size_t>(j)].hist);
+        ++wDcnt;
+    }
+    const double wD = wDcnt ? wDsum / static_cast<double>(wDcnt) : 0.0;
+
+    std::printf("\n[2] 同桶内平均 W1（河牌轴档，越小 = 同桶手的后续命运越一致）\n");
+    std::printf("  (A) 按当前强度分位分桶（现状抽象）: %6.3f\n", wA);
+    std::printf("  (B) 按势能均值分桶              : %6.3f  (%.1f%% vs A)\n",
+                wB, (wB - wA) / wA * 100.0);
+    std::printf("  (C) W1 空间 k-means（robopoker 式）: %6.3f  (%.1f%% vs A)\n",
+                wC, (wC - wA) / wA * 100.0);
+    std::printf("  (D) 随机配对（噪声地板）          : %6.3f\n", wD);
+    std::printf("\n[3] 判读\n");
+    if (wC < wA * 0.95) {
+        std::printf("  ✔ (C) 比 (A) 低 %.1f%% → 「下一街势能分布」携带了当前强度分位**没有**的信息，\n"
+                    "    potential-aware 重构有真实收益，路线 C 继续（下一步：建 256 桶 EMD 查表）。\n",
+                    (wA - wC) / wA * 100.0);
+    } else if (wC < wA * 1.02) {
+        std::printf("  ~ (C) 与 (A) 基本持平 → 分布形状几乎不带来额外信息，\n"
+                    "    potential-aware 换特征空间**可能**不是突破口，需要另找维度（先别写查表）。\n");
+    } else {
+        std::printf("  ✘ (C) 比 (A) 更高 → 当前强度分位已经是最优 1D 特征，potentially-aware 重构无收益，\n"
+                    "    路线 C 的第一根支柱塌了，应当判死并回到「翻后重解 + 蓝图先验」单点突破。\n");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "help";
     if (cmd == "train") return cmdTrain(argc, argv);
@@ -5683,6 +5884,7 @@ int main(int argc, char** argv) {
     if (cmd == "blueprint-br") return cmdBlueprintBr(argc, argv);
     if (cmd == "blueprint-distill") return cmdBlueprintDistill(argc, argv);
     if (cmd == "blueprint-eval") return cmdBlueprintEval(argc, argv);
+    if (cmd == "bp-abstract-probe") return cmdBpAbstractProbe(argc, argv);
     usage();
     return 0;
 }
