@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "texas/bp_abstract.hpp"
+#include "texas/bp_flop.hpp"
 #include "texas/hu.hpp"
 #include "texas/strength.hpp"
 
@@ -219,6 +220,9 @@ struct HUNLGame {
     // 指针在 clone()（= *this 拷贝）时自动带上 ✓。
     const PotAwareTable* paTable = nullptr;
     int paStreet = -1;  // 覆盖哪一街；-1 = 不覆盖（默认保持现状抽象）
+    // R64 M3：翻牌层的 potentially-aware 分层桶表（转牌轴上的分布 → 翻牌桶）
+    const FlopPotTable* paFlopTable = nullptr;
+    int paFlopStreet = -1;
 
     HUNLGame() = default;
     HUNLGame(Rng* r, int B, int cap, StrengthModel* m, int rec = 0, int sl = 0)
@@ -255,6 +259,12 @@ struct HUNLGame {
                 const Card hole[2] = {state.hole[p][0], state.hole[p][1]};
                 const Card board[4] = {state.board[0], state.board[1], state.board[2], state.board[3]};
                 const int b2 = paTable->bucketOf(hole, board, state.boardN);
+                if (b2 >= 0) cb = b2;
+            }
+            if (paFlopTable && paFlopStreet == static_cast<int>(state.street)) {
+                const Card hole[2] = {state.hole[p][0], state.hole[p][1]};
+                const Card board[3] = {state.board[0], state.board[1], state.board[2]};
+                const int b2 = paFlopTable->lookup(hole, board, state.boardN);
                 if (b2 >= 0) cb = b2;
             }
             bucketCache[p][state.street] = cb;

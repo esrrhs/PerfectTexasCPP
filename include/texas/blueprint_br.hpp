@@ -13,6 +13,7 @@
 
 #include <cstdint>
 
+#include "texas/bp_flop.hpp"
 #include "texas/blueprint.hpp"
 
 namespace texas {
@@ -32,6 +33,8 @@ struct BrConfig {
     // ---- R64：potentially-aware 牌力桶（与训练侧同一张表，保证口径一致） ----
     const PotAwareTable* paTable = nullptr;  // nullptr = 用现状抽象
     int paStreet = -1;                        // 覆盖哪一街（-1 = 不覆盖）
+    const FlopPotTable* paFlopTable = nullptr;  // R64 M3：翻牌层势能桶表
+    int paFlopStreet = -1;
     // R64 M5-c：**argmax 抽取**（robopoker 式）。部署策略若按「平均策略的 argmax」行动
     // （而不是从平均策略采样），BR 就要对着这个确定性策略打 ⇒ 加上这个开关，
     // 就能在**零外部机时**下离线测出 argmax 抽取对可利用度的影响。

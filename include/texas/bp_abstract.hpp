@@ -135,6 +135,9 @@ std::vector<int> assignToCentroids(const std::vector<SparseHist>& points,
 // ---------------------------------------------------------------------------
 uint64_t canonicalJointKey(const Card* hole, const Card* board, int boardCount);
 
+// 不带 hole 标记的**牌面集合**规范形（枚举 n 张板面的花色不等价代表时用）。
+uint64_t canonicalSetKey(const Card* cards, int n);
+
 // 全部花色不等价的 4 张板面代表（用于两阶段枚举，避免枚举 3.05 亿具体手牌）。
 std::vector<std::array<Card, 4>> canonicalBoardForms();
 
@@ -181,6 +184,10 @@ public:
     // 每个簇的「河牌势能均值」与「簇内成员数」，用于检查单调性。
     const std::vector<double>& clusterRiverMean() const { return centroidMean_; }
     const std::vector<int>& clusterSize() const { return centroidCount_; }
+
+    const std::vector<uint64_t>& keys() const { return keys_; }
+    const std::vector<uint16_t>& buckets() const { return buckets_; }
+    const std::vector<std::array<int, kRiverAxisBins>>& centroids() const { return centroids_; }
 
     // 构建用（仅在 build 过程中使用）
     std::vector<uint64_t>& keys() { return keys_; }

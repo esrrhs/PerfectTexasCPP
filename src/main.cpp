@@ -39,6 +39,7 @@
 #include "texas/blueprint.hpp"
 #include "texas/blueprint_br.hpp"
 #include "texas/bp_abstract.hpp"
+#include "texas/bp_flop.hpp"
 #include "texas/range_posterior.hpp"
 #include "texas/rivercfr.hpp"
 
@@ -4966,6 +4967,8 @@ struct BlueprintMeta {
     // 否则 train/br/distill 会对同一张表用不同口径解释 → 读数不可比）
     int paStreet = -1;             // 覆盖哪一街（-1 = 用现状抽象）
     std::string paTablePath;       // 势能桶表路径（空 = 不用）
+    int paFlopStreet = -1;         // R64 M3：翻牌层势能桶覆盖街（-1 = 不用）
+    std::string paFlopTablePath;   // 翻牌层势能桶表路径（空 = 不用）
 };
 
 bool writeBlueprintMeta(const std::string& dir, const BlueprintMeta& m) {
@@ -4973,10 +4976,11 @@ bool writeBlueprintMeta(const std::string& dir, const BlueprintMeta& m) {
     if (!f) return false;
     std::fprintf(f,
                  "iters %llu\nseed %llu\nbuckets %d\nraise_cap %d\nrecall %d\nslim %d\nstride %d\n"
-                 "pa_street %d\npa_table %s\n",
+                 "pa_street %d\npa_table %s\npa_flop_street %d\npa_flop_table %s\n",
                  static_cast<unsigned long long>(m.iters),
                  static_cast<unsigned long long>(m.seed), m.buckets, m.raiseCap, m.recall, m.slim,
-                 texas::kAbstractStride, m.paStreet, m.paTablePath.c_str());
+                 texas::kAbstractStride, m.paStreet, m.paTablePath.c_str(), m.paFlopStreet,
+                 m.paFlopTablePath.c_str());
     std::fclose(f);
     return true;
 }
@@ -4998,6 +5002,7 @@ bool readBlueprintMetaFile(const std::string& path, BlueprintMeta& m) {
         else if (std::strcmp(k, "slim") == 0) m.slim = static_cast<int>(v);
         else if (std::strcmp(k, "stride") == 0 && v != texas::kAbstractStride) return false;
         else if (std::strcmp(k, "pa_street") == 0) m.paStreet = static_cast<int>(v);
+        else if (std::strcmp(k, "pa_flop_street") == 0) m.paFlopStreet = static_cast<int>(v);
     }
     // pa_table 是路径（含 '/' 与 '~'，没有空格），单独按整行读
     {
@@ -5005,6 +5010,7 @@ bool readBlueprintMetaFile(const std::string& path, BlueprintMeta& m) {
         std::string ln;
         while (std::getline(in2, ln)) {
             if (ln.rfind("pa_table ", 0) == 0) m.paTablePath = ln.substr(9);
+            else if (ln.rfind("pa_flop_table ", 0) == 0) m.paFlopTablePath = ln.substr(13);
         }
     }
     return hasIters && hasB && hasR;
@@ -5143,6 +5149,24 @@ int cmdBlueprintTrain(int argc, char** argv) {
     // ---- R64：potentially-aware 牌力桶（转牌街默认） ----
     texas::PotAwareTable paTab;
     const texas::PotAwareTable* paPtr = nullptr;
+    // R64 M3：翻牌层势能桶表
+    texas::FlopPotTable paFlopTab;
+    const texas::FlopPotTable* paFlopPtr = nullptr;
+    {
+        const std::string paFlopPath = argStr(argc, argv, "--pot-aware-flop-table", "");
+        const int paFlopStreet = argInt(argc, argv, "--pot-aware-flop-street", 1 /*ST_FLOP*/);
+        if (!paFlopPath.empty()) {
+            if (!paFlopTab.load(paFlopPath)) {
+                std::printf("!! 读不到翻牌势能桶表: %s\n", paFlopPath.c_str());
+                return 1;
+            }
+            paFlopPtr = &paFlopTab;
+            meta.paFlopStreet = paFlopStreet;
+            meta.paFlopTablePath = paFlopPath;
+            std::printf("pot-aware(翻牌): 表 %s | 覆盖街=%d | 簇=%d\n", paFlopPath.c_str(), paFlopStreet,
+                        paFlopTab.clusters());
+        }
+    }
     if (!meta.paTablePath.empty()) {
         if (!paTab.load(meta.paTablePath)) {
             std::printf("!! 读不到势能桶表: %s\n", meta.paTablePath.c_str());
@@ -5156,6 +5180,8 @@ int cmdBlueprintTrain(int argc, char** argv) {
     texas::HUNLGame root(&rng, buckets, raiseCap, &sm, recall, slim);
     root.paTable = paPtr;
     root.paStreet = meta.paStreet;
+    root.paFlopTable = paFlopPtr;
+    root.paFlopStreet = meta.paFlopStreet;
     const uint64_t start = meta.iters;
     uint64_t done = 0;
     uint64_t nextSave = (start / saveEvery + 1) * saveEvery;
@@ -5253,6 +5279,25 @@ int cmdBlueprintBr(int argc, char** argv) {
         if (!paGiven && haveMeta) {
             paPath = m.paTablePath;
             paStreet = m.paStreet;
+        }
+        // 翻牌层（R64 M3）
+        const bool paFlopGiven = argValue(argc, argv, "--pot-aware-flop-table", nullptr) != nullptr;
+        std::string paFlopPath = argStr(argc, argv, "--pot-aware-flop-table", "");
+        int paFlopStreet = argInt(argc, argv, "--pot-aware-flop-street", 1 /*ST_FLOP*/);
+        if (!paFlopGiven && haveMeta) {
+            paFlopPath = m.paFlopTablePath;
+            paFlopStreet = m.paFlopStreet;
+        }
+        if (!paFlopPath.empty()) {
+            static texas::FlopPotTable paFlopTab;
+            if (!paFlopTab.load(paFlopPath)) {
+                std::printf("!! 读不到翻牌势能桶表: %s\n", paFlopPath.c_str());
+                return 1;
+            }
+            cfg.paFlopTable = &paFlopTab;
+            cfg.paFlopStreet = paFlopStreet;
+            std::printf("pot-aware(翻牌): 表 %s | 覆盖街=%d | 簇=%d\n", paFlopPath.c_str(),
+                        paFlopStreet, paFlopTab.clusters());
         }
         if (!paPath.empty()) {
             if (!paTab.load(paPath)) {
@@ -7342,6 +7387,279 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("\n判读：百分位均值远高于 50%% ⇒ 后验真的把对手的真实底牌排到了前面 ⇒ 可用作范围先验。\n");
+        return 0;
+    }
+    if (std::strcmp(argv[1], "bp-abstract-build-flop") == 0) {
+        // R64 M3：构建翻牌层势能桶表（转牌轴 = 有序的 256 个转牌桶）。
+        const std::string turnPath = argStr(argc, argv, "--turn-table", "");
+        const std::string outPath = argStr(argc, argv, "--out", "");
+        const int clusters = argInt(argc, argv, "--clusters", 256);
+        const int strengthGroups = argInt(argc, argv, "--strength-groups", 16);
+        const int iters = argInt(argc, argv, "--iters", 20);
+        const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+        if (turnPath.empty() || outPath.empty()) {
+            std::printf("bp-abstract-build-flop 需要 --turn-table FILE 与 --out FILE\n");
+            return 1;
+        }
+        texas::PotAwareTable turn;
+        if (!turn.load(turnPath)) {
+            std::printf("!! 读不到转牌表: %s\n", turnPath.c_str());
+            return 1;
+        }
+        // 转牌轴：按各转牌桶质心的「河牌势能均值」排序 ⇒ 有序轴
+        std::vector<int> axisOrder(turn.clusters());
+        for (int i = 0; i < turn.clusters(); ++i) axisOrder[static_cast<size_t>(i)] = i;
+        const auto& cents = turn.centroids();
+        std::vector<double> means(cents.size(), 0.0);
+        for (size_t i = 0; i < cents.size(); ++i) {
+            double s1 = 0.0;
+            long long tot = 0;
+            for (int b = 0; b < texas::kRiverAxisBins; ++b) {
+                s1 += static_cast<double>(cents[i][static_cast<size_t>(b)]) * b;
+                tot += cents[i][static_cast<size_t>(b)];
+            }
+            means[i] = (tot > 0) ? s1 / static_cast<double>(tot) : 0.0;
+        }
+        std::sort(axisOrder.begin(), axisOrder.end(),
+                  [&](int a, int b) { return means[static_cast<size_t>(a)] < means[static_cast<size_t>(b)]; });
+        std::printf("转牌轴：%d 个桶，按河牌势能均值排序（%.2f → %.2f）\n", turn.clusters(),
+                    means[static_cast<size_t>(axisOrder.front())],
+                    means[static_cast<size_t>(axisOrder.back())]);
+        texas::FlopPotTable flop;
+        std::string err;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!texas::buildFlopPotTable(turn, axisOrder, clusters, strengthGroups, 0, iters, seed, &flop, &err)) {
+            std::printf("!! 构建失败: %s\n", err.c_str());
+            return 1;
+        }
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        {
+            const std::filesystem::path p(outPath);
+            if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+        }
+        if (!flop.save(outPath)) {
+            std::printf("!! 写表失败: %s\n", outPath.c_str());
+            return 1;
+        }
+        std::printf("翻牌表已写入 %s（%zu 类 × %d 簇，用时 %.1fs）\n", outPath.c_str(), flop.size(),
+                    flop.clusters(), secs);
+        return 0;
+    }
+    if (std::strcmp(argv[1], "suit-invariance") == 0) {
+        // 检验 strength 评分的**花色不变性**：对随机 6/7 张手牌施加随机花色置换，
+        // 比较 evaluateBest 与 postflopPercentile 是否不变。
+        // 这是整个 pot-aware 抽象（河牌轴 + 同构类压缩）的前提。
+        const int n = argInt(argc, argv, "--hands", 20000);
+        const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+        texas::StrengthModel& sm = texas::StrengthModel::instance();
+        texas::Rng rng(seed);
+        int scBad = 0, pcBad = 0, pct6Bad = 0;
+        int shown = 0;
+        for (int i = 0; i < n; ++i) {
+            const int nc = (i % 2 == 0) ? 6 : 7;
+            texas::Card cards[7];
+            bool used[texas::kNumCards] = {false};
+            int picked = 0;
+            while (picked < nc) {
+                const int c = static_cast<int>(rng() % 52);
+                if (used[c]) continue;
+                used[c] = true;
+                cards[picked++] = static_cast<texas::Card>(c);
+            }
+            int perm[4] = {0, 1, 2, 3};
+            for (int j = 3; j > 0; --j) {
+                const int k = static_cast<int>(rng() % static_cast<uint64_t>(j + 1));
+                std::swap(perm[j], perm[k]);
+            }
+            texas::Card permuted[7];
+            for (int j = 0; j < nc; ++j) {
+                permuted[j] = static_cast<texas::Card>(
+                    texas::cardRank(cards[j]) * 4 + perm[texas::cardSuit(cards[j])]);
+            }
+            const int s1 = texas::evaluateBest(cards, nc);
+            const int s2 = texas::evaluateBest(permuted, nc);
+            if (s1 != s2) {
+                ++scBad;
+                if (shown < 3) {
+                    ++shown;
+                    std::printf("  评分失配: ");
+                    for (int j = 0; j < nc; ++j)
+                        std::printf("%s ", texas::cardToString(cards[j]).c_str());
+                    std::printf("=> %d  vs  ", s1);
+                    for (int j = 0; j < nc; ++j)
+                        std::printf("%s ", texas::cardToString(permuted[j]).c_str());
+                    std::printf("=> %d\n", s2);
+                }
+            }
+            // 分位（含听牌修正的那条 strength 路径）
+            if (nc == 7) {
+                const texas::Card h1[2] = {cards[0], cards[1]};
+                const texas::Card h2[2] = {permuted[0], permuted[1]};
+                const texas::Card b1[5] = {cards[2], cards[3], cards[4], cards[5], cards[6]};
+                const texas::Card b2[5] = {permuted[2], permuted[3], permuted[4], permuted[5], permuted[6]};
+                if (std::fabs(sm.postflopPercentile(h1, b1, 5) -
+                              sm.postflopPercentile(h2, b2, 5)) > 1e-12) ++pcBad;
+            } else {
+                const texas::Card h1[2] = {cards[0], cards[1]};
+                const texas::Card h2[2] = {permuted[0], permuted[1]};
+                const texas::Card b1[4] = {cards[2], cards[3], cards[4], cards[5]};
+                const texas::Card b2[4] = {permuted[2], permuted[3], permuted[4], permuted[5]};
+                if (std::fabs(sm.postflopPercentile(h1, b1, 4) -
+                              sm.postflopPercentile(h2, b2, 4)) > 1e-12) ++pct6Bad;
+            }
+        }
+        std::printf("=== strength 花色不变性检验（%d 副手牌）===\n", n);
+        std::printf("  7 张 best-5 分数失配: %d\n", scBad);
+        std::printf("  7 张 strength 分位失配: %d\n", pcBad);
+        std::printf("  6 张 strength 分位失配: %d\n", pct6Bad);
+        std::printf("\n判读：全 0 ⇒ 评分花色不变（河牌轴与同构类压缩的前提成立）。\n");
+        return 0;
+    }
+    if (std::strcmp(argv[1], "canon-fuzz") == 0) {
+        // 同构类 key 的**完备性暴力测试**：随机采 N 副 6 张手牌，按 canonicalJointKey 分组；
+        // 对每个含 >=2 个成员的组，比较它们的势能直方图是否一致。
+        // key 完备 <=> 同组内直方图必须全同；出现差异 => key 把不等价的手牌并进了一类。
+        const int n = argInt(argc, argv, "--hands", 40000);
+        const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+        texas::StrengthModel& sm = texas::StrengthModel::instance();
+        texas::Rng rng(seed);
+        std::vector<uint64_t> keys;
+        std::vector<texas::SparseHist> hists;
+        struct H6 { texas::Card c[6]; };
+        std::vector<H6> hands;
+        keys.reserve(static_cast<size_t>(n));
+        hists.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            texas::Card cards[6];
+            int picked = 0;
+            while (picked < 6) {
+                const texas::Card c = static_cast<texas::Card>(rng() % 52);
+                bool dup = false;
+                for (int j = 0; j < picked; ++j) {
+                    if (cards[j] == c) { dup = true; break; }
+                }
+                if (!dup) cards[picked++] = c;
+            }
+            const texas::Card hole[2] = {cards[0], cards[1]};
+            const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+            keys.push_back(texas::canonicalJointKey(hole, bd, 4));
+            hists.push_back(texas::turnPotentialHist(sm, hole, bd));
+            hands.push_back({hole[0], hole[1], bd[0], bd[1], bd[2], bd[3]});
+        }
+        std::vector<int> order(keys.size());
+        for (size_t i2 = 0; i2 < order.size(); ++i2) order[i2] = static_cast<int>(i2);
+        std::sort(order.begin(), order.end(),
+                  [&](int a, int b) { return keys[static_cast<size_t>(a)] < keys[static_cast<size_t>(b)]; });
+        int groups = 0, multi = 0, badGroups = 0, badPairs = 0;
+        size_t i2 = 0;
+        while (i2 < order.size()) {
+            size_t j = i2;
+            while (j < order.size() &&
+                   keys[static_cast<size_t>(order[j])] == keys[static_cast<size_t>(order[i2])]) ++j;
+            ++groups;
+            if (j - i2 >= 2) {
+                ++multi;
+                bool bad = false;
+                for (size_t a = i2; a < j && !bad; ++a) {
+                    for (size_t b = a + 1; b < j; ++b) {
+                        const double d = texas::wasserstein1(
+                            hists[static_cast<size_t>(order[a])], hists[static_cast<size_t>(order[b])]);
+                        if (d > 1e-9) { ++badPairs; bad = true; break; }
+                    }
+                }
+                if (bad) {
+                    ++badGroups;
+                    if (badGroups <= 3) {
+                        // 打印这个反例的两副手牌（rank/suit/isHole）
+                        for (size_t a = i2; a < j; ++a) {
+                            const size_t b = a + 1;
+                            if (b >= j) break;
+                            const double d = texas::wasserstein1(
+                                hists[static_cast<size_t>(order[a])], hists[static_cast<size_t>(order[b])]);
+                            if (d <= 1e-9) continue;
+                            // 两副手牌的牌（重抽一次，用同样的下标）
+                            std::printf("    反例 %d：key=%.14llx  W1=%.3f\n", badGroups,
+                                        static_cast<unsigned long long>(
+                                            keys[static_cast<size_t>(order[a])]),
+                                        d);
+                            const H6& hA = hands[static_cast<size_t>(order[a])];
+                            const H6& hB = hands[static_cast<size_t>(order[b])];
+                            auto dump = [&](const H6& hh) {
+                                std::printf("      手牌: hole %s %s | board %s %s %s %s\n",
+                                            texas::cardToString(hh.c[0]).c_str(),
+                                            texas::cardToString(hh.c[1]).c_str(),
+                                            texas::cardToString(hh.c[2]).c_str(),
+                                            texas::cardToString(hh.c[3]).c_str(),
+                                            texas::cardToString(hh.c[4]).c_str(),
+                                            texas::cardToString(hh.c[5]).c_str());
+                            };
+                            dump(hA);
+                            dump(hB);
+                            // 直接算两副手牌的直方图并对比（用最直接的实现，不经类映射）
+                            {
+                                const texas::Card aH[2] = {hA.c[0], hA.c[1]};
+                                const texas::Card aB[4] = {hA.c[2], hA.c[3], hA.c[4], hA.c[5]};
+                                const texas::Card bH[2] = {hB.c[0], hB.c[1]};
+                                const texas::Card bB[4] = {hB.c[2], hB.c[3], hB.c[4], hB.c[5]};
+                                const auto ha = texas::turnPotentialHist(sm, aH, aB);
+                                const auto hb = texas::turnPotentialHist(sm, bH, bB);
+                                std::printf("      A 直方图: ");
+                                for (size_t q = 0; q < ha.bin.size(); ++q)
+                                    std::printf("(%d x%d) ", ha.bin[q], ha.cnt[q]);
+                                std::printf("\n      B 直方图: ");
+                                for (size_t q = 0; q < hb.bin.size(); ++q)
+                                    std::printf("(%d x%d) ", hb.bin[q], hb.cnt[q]);
+                                std::printf("\n      6 张 strength: A=%.9f B=%.9f\n",
+                                            sm.postflopPercentile(aH, aB, 4),
+                                            sm.postflopPercentile(bH, bB, 4));
+                                // 找出档位不同的那个未见河牌，打印两边的 7 张分数与分位
+                                for (int c = 0; c < 52; ++c) {
+                                    const bool usedA = (c == aH[0] || c == aH[1] || c == aB[0] ||
+                                                       c == aB[1] || c == aB[2] || c == aB[3]);
+                                    if (usedA) continue;
+                                    texas::Card f5[5] = {aB[0], aB[1], aB[2], aB[3], c};
+                                    const int b5[5] = {f5[0], f5[1], f5[2], f5[3], f5[4]};
+                                    const int scA = texas::evaluateBest(b5, 7);
+                                    const double pA = sm.postflopPercentile(aH, f5, 5);
+                                    // B 侧：把 c 映到「同花色轨道」的等价牌 —— 用 key 的规范形找
+                                    // 直接找 B 的未见牌里百分位最接近 A 的那个
+                                    double bestDiff = 1e18;
+                                    int bestC = -1;
+                                    double pB = 0.0;
+                                    for (int d = 0; d < 52; ++d) {
+                                        const bool usedB = (d == bH[0] || d == bH[1] || d == bB[0] ||
+                                                           d == bB[1] || d == bB[2] || d == bB[3]);
+                                        if (usedB) continue;
+                                        texas::Card g5[5] = {bB[0], bB[1], bB[2], bB[3], d};
+                                        const double pd = sm.postflopPercentile(bH, g5, 5);
+                                        const double diff = std::fabs(pd - pA);
+                                        if (diff < bestDiff) { bestDiff = diff; bestC = d; pB = pd; }
+                                    }
+                                    if (bestDiff > 1e-12) {
+                                        texas::Card g5[5] = {bB[0], bB[1], bB[2], bB[3], bestC};
+                                        const int b5b[5] = {g5[0], g5[1], g5[2], g5[3], g5[4]};
+                                        std::printf("      河牌 %s：A 分位 %.9f（7 张分数 %d） vs B 最接近的 %s 分位 %.9f"
+                                                    "（7 张分数 %d）\n",
+                                                    texas::cardToString(static_cast<texas::Card>(c)).c_str(), pA,
+                                                    scA,
+                                                    texas::cardToString(static_cast<texas::Card>(bestC)).c_str(), pB,
+                                                    texas::evaluateBest(b5b, 7));
+                                        break;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            i2 = j;
+        }
+        std::printf("=== 同构类 key 完备性暴力测试（%d 副手牌）===\n", n);
+        std::printf("  不同 key 数: %d | 含 >=2 个成员的组: %d\n", groups, multi);
+        std::printf("  **组内直方图不一致的组: %d / %d（%.1f%%）**\n", badGroups, multi,
+                    multi ? 100.0 * badGroups / multi : 0.0);
+        std::printf("\n判读：0%% => key 完备（可安全用作查表键）；>0%% => key 合并了不等价的手牌。\n");
         return 0;
     }
     if (std::strcmp(argv[1], "range-bc-compare") == 0) {

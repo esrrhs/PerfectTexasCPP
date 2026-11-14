@@ -55,6 +55,8 @@ struct BrCtx {
     int brBucket[4] = {0, 0, 0, 0};  // 自洽性检查用：BR 固定底牌在四条街的桶
     const PotAwareTable* paTable = nullptr;  // R64：potentially-aware 牌力桶
     int paStreet = -1;
+    const FlopPotTable* paFlopTable = nullptr;  // R64 M3：翻牌层势能桶表
+    int paFlopStreet = -1;
     bool argmax = false;  // R64 M5-c：argmax 抽取
     bool policyMode = false;
     Rng* rng = nullptr;
@@ -115,6 +117,11 @@ void prepareSample(BrCtx& c, const HUState& root, int brSeat) {
             const int b2 = c.paTable->bucketOf(bh, board, boardN);
             if (b2 >= 0) c.brBucket[st] = b2;
         }
+        if (c.paFlopTable && c.paFlopStreet == st && st == ST_FLOP) {
+            const Card bh[2] = {hero7[0], hero7[1]};
+            const int b2 = c.paFlopTable->lookup(bh, board, 3);
+            if (b2 >= 0) c.brBucket[st] = b2;
+        }
     }
 
     int totalValid = 0;
@@ -140,6 +147,10 @@ void prepareSample(BrCtx& c, const HUState& root, int brSeat) {
                 b = sm.postflopBucket(hole, board, boardN, c.buckets);
                 if (c.paTable && c.paStreet == st) {
                     const int b2 = c.paTable->bucketOf(hole, board, boardN);
+                    if (b2 >= 0) b = b2;
+                }
+                if (c.paFlopTable && c.paFlopStreet == st && st == ST_FLOP) {
+                    const int b2 = c.paFlopTable->lookup(hole, board, 3);
                     if (b2 >= 0) b = b2;
                 }
             }
@@ -331,6 +342,8 @@ BrResult runBlueprintBR(const RegretTable& tab, const BrConfig& cfg) {
     c.slim = cfg.slim;
     c.paTable = cfg.paTable;
     c.paStreet = cfg.paStreet;
+    c.paFlopTable = cfg.paFlopTable;
+    c.paFlopStreet = cfg.paFlopStreet;
     c.argmax = cfg.argmax;
     buildCombos(c);
 

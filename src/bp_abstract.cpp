@@ -117,6 +117,16 @@ uint64_t canonicalForm(const int* ranks, const int* suits, const int* flags, int
 
 }  // namespace
 
+uint64_t canonicalSetKey(const Card* cards, int n) {
+    int ranks[8], suits[8], flags[8];
+    for (int i = 0; i < n; ++i) {
+        ranks[i] = cardRank(cards[i]);
+        suits[i] = cardSuit(cards[i]);
+        flags[i] = 0;
+    }
+    return canonicalForm(ranks, suits, flags, n);
+}
+
 uint64_t canonicalJointKey(const Card* hole, const Card* board, int boardCount) {
     int ranks[8], suits[8], flags[8];
     const int n = 2 + boardCount;
@@ -175,10 +185,15 @@ SparseHist turnPotentialHist(const StrengthModel& sm, const Card* hole, const Ca
     for (int i = 0; i < 2; ++i) used[hole[i]] = true;
     for (int i = 0; i < 4; ++i) used[board4[i]] = true;
 
+    // ⚠️ v1 的写法有**栈缓冲区溢出**：`Card five[5]` 只有 5 个元素，
+    // 而 `for (i < 4) five[2 + i] = board4[i];` 写到 five[5]。
+    // 更糟的是语义也错：five[0..1] 被写成 hole，于是
+    // `postflopPercentile(hole, five, 5)` 实际算的是
+    // 「洞牌出现两次、board4[2..3] 缺失」的 7 张怪牌；
+    // 再叠加越界写坏相邻栈内存 ⇒ 直方图**连花色不变性都不成立**。
+    // ⇒ 修正：five = board4(4) + 河牌(1)，洞牌单独传。
     Card five[5];
-    five[0] = hole[0];
-    five[1] = hole[1];
-    for (int i = 0; i < 4; ++i) five[2 + i] = board4[i];
+    for (int i = 0; i < 4; ++i) five[i] = board4[i];
 
     for (int c = 0; c < kNumCards; ++c) {
         if (used[c]) continue;
