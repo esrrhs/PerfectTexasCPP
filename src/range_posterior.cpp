@@ -37,17 +37,20 @@ std::vector<int> opponentActionsOnStreet(const HUState& s, int heroSeat, int str
 
 std::vector<float> rangeFromHistory(const HUState& s, int heroSeat,
                                     const std::vector<std::pair<Card, Card>>& combos,
-                                    int boardN) {
+                                    int boardN, int observedKind) {
     std::vector<float> w(combos.size(), 0.0f);
     if (combos.empty() || boardN < 0 || boardN > 5) return w;
 
     const int st = static_cast<int>(s.street);
     if (st < 0 || st > 3) return w;
-    const std::vector<int> kinds = opponentActionsOnStreet(s, heroSeat, st);
+    std::vector<int> kinds = opponentActionsOnStreet(s, heroSeat, st);
     // 对手在这条街还没动作 ⇒ 观测线没有信息 ⇒ 均匀（求解器内部会归一化）
     if (kinds.empty()) {
-        std::fill(w.begin(), w.end(), 1.0f);
-        return w;
+        if (observedKind >= 0) kinds.push_back(observedKind);
+        else {
+            std::fill(w.begin(), w.end(), 1.0f);
+            return w;
+        }
     }
 
     // 公共牌（只用 boardN 张）
@@ -80,6 +83,60 @@ std::vector<float> rangeFromHistory(const HUState& s, int heroSeat,
         const Card c0 = combos[i].first;
         const Card c1 = combos[i].second;
         if (c0 == hero0 || c0 == hero1 || c1 == hero0 || c1 == hero1) continue;
+        const Card hh[2] = {c0, c1};
+        const float pct = handStrength(hh, board, boardN);
+        const int bin = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+        const double p = wBin[bin];
+        if (p > 0.0) w[i] = static_cast<float>(p);
+    }
+    return w;
+}
+
+std::vector<float> rangeWeightsFromJoint(const HUState& s, int targetSeat, int actionKind,
+                                         const std::vector<std::pair<Card, Card>>& combos,
+                                         int boardN) {
+    std::vector<float> w(combos.size(), 0.0f);
+    if (combos.empty() || boardN < 0 || boardN > 5) return w;
+    const int st = static_cast<int>(s.street);
+    if (st < 0 || st > 3 || actionKind < 0 || actionKind > 2) {
+        std::fill(w.begin(), w.end(), 1.0f);
+        return w;
+    }
+    // **被推断的那一方**（targetSeat）自己在当前街的动作类型
+    // （若有多条则取似然之积 —— 近似条件独立）。
+    // ⚠️ 这里是 targetSeat 本身，不是 1-targetSeat：我们要从「他打了什么」反推「他拿着什么」。
+    std::vector<int> kinds;
+    for (int i = 0; i < s.histLen && i < kMaxHist; ++i) {
+        const HistEntry& h = s.hist[i];
+        if (static_cast<int>(h.seat) != targetSeat) continue;
+        if (static_cast<int>(h.street) != st) continue;
+        int kind;
+        if (h.kind == MK_FOLD) kind = 0;
+        else if (h.kind == MK_CHECK || h.kind == MK_CALL) kind = 1;
+        else kind = 2;
+        kinds.push_back(kind);
+    }
+    if (kinds.empty()) kinds.push_back(actionKind);  // 观测动作由调用方给
+    if (kinds.empty()) {
+        std::fill(w.begin(), w.end(), 1.0f);
+        return w;
+    }
+
+    // 权重 ∝ Π_i J[street][kind_i][bin]
+    double wBin[10];
+    for (int b = 0; b < 10; ++b) {
+        double p = 1.0;
+        for (int k : kinds) p *= static_cast<double>(kOppJoint[st][k][b]);
+        wBin[b] = p;
+    }
+    Card board[5] = {0, 0, 0, 0, 0};
+    for (int i = 0; i < boardN; ++i) board[i] = static_cast<Card>(s.board[i]);
+    const Card h0 = static_cast<Card>(s.hole[targetSeat][0]);
+    const Card h1 = static_cast<Card>(s.hole[targetSeat][1]);
+    for (size_t i = 0; i < combos.size(); ++i) {
+        const Card c0 = combos[i].first;
+        const Card c1 = combos[i].second;
+        if (c0 == h0 || c0 == h1 || c1 == h0 || c1 == h1) continue;
         const Card hh[2] = {c0, c1};
         const float pct = handStrength(hh, board, boardN);
         const int bin = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));

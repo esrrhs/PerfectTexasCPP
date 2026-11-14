@@ -7010,6 +7010,8 @@ int main(int argc, char** argv) {
         int done = 0;
         int dbgBotActs = 0, dbgRiverActs = 0, dbgRiverBadN = 0, dbgRiverBot = 0, dbgSlotBad = 0,
             dbgRWFail = 0, dbgTrueMiss = 0, dbgBets = 0;
+        double wirePctSum = 0.0;
+        int wireTop10 = 0, wireN = 0;
         double bcPctSum = 0.0, coarsePctSum = 0.0;
         int bcTop1 = 0, bcTop10 = 0, coarseTop1 = 0, coarseTop10 = 0;
         for (const auto& path : csvs) {
@@ -7115,50 +7117,85 @@ int main(int argc, char** argv) {
                                 if (trueIdx < 0) ++dbgTrueMiss;
                                 if (trueIdx >= 0 && trueIdx < static_cast<int>(cw.size())) {
                                     const double wTrue = cw[static_cast<size_t>(trueIdx)];
-                                    double below = 0.0;
+                                    double below = 0.0, totB = 0.0;
                                     for (size_t q = 0; q < cw.size(); ++q) {
+                                        totB += cw[q];
                                         if (cw[q] < wTrue) below += cw[q];
                                     }
-                                    bcPctSum += below;
+                                    bcPctSum += (totB > 0.0) ? (below / totB) : 1.0;
                                     if (below < 0.01) ++bcTop1;
                                     if (below < 0.10) ++bcTop10;
                                     ++done;
-                                    // ★ 粗桶路径（联合表后验）也要一起打分 —— 只测 BC 会误判
+                                    // ★ 实际部署路径（riverRangeAt，当前已切到联合表）也要打分。
+                                    // ⚠️ 语义：riverRangeFor 估的是「目标座位可能持有哪些牌」，
+                                    // 会排除「已知持有的牌」（我们自己的底牌 + 公共牌）。
+                                    // 测试里目标就是 bot，若把 bot 的真牌留在 hole[botSeat]，
+                                    // 它会被当成"已知"排除 ⇒ 真牌根本不在候选里（百分位恒为 0）。
+                                    // ⇒ 正确做法：把 hole[botSeat] 换成不在公共牌上的占位牌。
                                     {
+                                    texas::HUState stFake = st;
+                                    {
+                                        bool used[texas::kNumCards] = {false};
+                                        for (int z = 0; z < 5; ++z) used[st.board[z]] = true;
+                                        used[st.hole[mySeat][0]] = true;
+                                        used[st.hole[mySeat][1]] = true;
+                                        int placed = 0;
+                                        for (int c = 0; c < 52 && placed < 2; ++c) {
+                                            if (used[c]) continue;
+                                            stFake.hole[botSeat][placed++] = static_cast<uint8_t>(c);
+                                        }
+                                    }
+                                    const std::vector<texas::RiverCombo> rc = texas::riverCombos(stFake);
+                                    const auto wr = texas::riverRangeAt(stFake, botSeat, last, &actor);
+                                    double wT = 0.0, belowW = 0.0, totW = 0.0;
+                                    for (size_t q = 0; q < rc.size() && q < wr.size(); ++q) {
+                                        const bool isTrue =
+                                            (rc[q].c0 == static_cast<texas::Card>(st.hole[botSeat][0]) &&
+                                             rc[q].c1 == static_cast<texas::Card>(st.hole[botSeat][1])) ||
+                                            (rc[q].c0 == static_cast<texas::Card>(st.hole[botSeat][1]) &&
+                                             rc[q].c1 == static_cast<texas::Card>(st.hole[botSeat][0]));
+                                        (void)0;
+                                        if (isTrue) wT = wr[q];
+                                        totW += wr[q];
+                                    }
+                                    for (size_t q = 0; q < wr.size(); ++q) {
+                                        if (wr[q] < wT) belowW += wr[q];
+                                    }
+                                    wirePctSum += (totW > 0.0) ? (belowW / totW) : 1.0;
+                                    if (belowW < 0.10) ++wireTop10;
+                                    ++wireN;
+                                }
+                                // ★ 粗桶路径（联合表后验）也要一起打分 —— 只测 BC 会误判
+                                    {
+                                        // 同一口径：真牌权重百分位（除以总权重）
                                         const std::vector<texas::RiverCombo> rc = texas::riverCombos(st);
                                         std::vector<std::pair<texas::Card, texas::Card>> prs;
                                         for (const auto& cc : rc) prs.emplace_back(cc.c0, cc.c1);
-                                        const auto w = texas::rangeFromHistory(st, mySeat, prs, 5);
+                                        const int kind = (last.slot == texas::kSlotFold)
+                                                            ? 0
+                                                            : (last.slot == texas::kSlotCheckCall ? 1 : 2);
+                                        const auto w = texas::rangeFromHistory(st, mySeat, prs, 5, kind);
                                         double wT = 0.0, belowC = 0.0, tot = 0.0;
-                                        for (size_t q = 0; q < prs.size() && q < w.size(); ++q) {
+                                        for (size_t q = 0; q < rc.size() && q < w.size(); ++q) {
+                                            const bool isTrue =
+                                                (rc[q].c0 == static_cast<texas::Card>(st.hole[botSeat][0]) &&
+                                                 rc[q].c1 == static_cast<texas::Card>(st.hole[botSeat][1])) ||
+                                                (rc[q].c0 == static_cast<texas::Card>(st.hole[botSeat][1]) &&
+                                                 rc[q].c1 == static_cast<texas::Card>(st.hole[botSeat][0]));
+                                            if (isTrue) wT = w[q];
                                             tot += w[q];
-                                            const texas::Card hh2[2] = {prs[q].first, prs[q].second};
-                                            int bds[5] = {0, 0, 0, 0, 0};
-                                            for (int z = 0; z < 5; ++z) bds[z] = int(st.board[z]);
-                                            const float pct = texas::handStrength(hh2, bds, 5);
-                                            const int bb2 = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
-                                            const double wt = w[q] / std::max<double>(1.0, 1.0) *
-                                                             1.0;  // 权重按档取值
-                                            (void)wt;
-                                            const double wt2 = w[q];
-                                            if (bb2 == trueBin) wT += wt2;
-                                            (void)wT;
-                                            belowC += 0.0;
-                                            (void)belowC;
                                         }
-                                        // 真牌所在档的后验质量 vs 均匀
-                                        double binMass = 0.0, totMass = 0.0;
-                                        for (size_t q = 0; q < prs.size() && q < w.size(); ++q) {
-                                            const texas::Card hh2[2] = {prs[q].first, prs[q].second};
-                                            int bds[5] = {0, 0, 0, 0, 0};
-                                            for (int z = 0; z < 5; ++z) bds[z] = int(st.board[z]);
-                                            const float pct = texas::handStrength(hh2, bds, 5);
-                                            const int bb2 = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
-                                            totMass += w[q];
-                                            if (bb2 == trueBin) binMass += w[q];
+                                        for (size_t q = 0; q < w.size(); ++q) {
+                                            if (w[q] < wT) belowC += w[q];
                                         }
-                                        coarsePctSum += (totMass > 0.0) ? (1.0 - binMass / totMass) : 1.0;
-                                        if (totMass > 0.0 && binMass / totMass > 0.10) ++coarseTop10;
+                                        coarsePctSum += (tot > 0.0) ? (belowC / tot) : 1.0;
+                                        if (tot > 0.0 && belowC / tot < 0.10) ++coarseTop10;
+                                        if (wireN < 5) {
+                                            std::printf("    调试：真牌桶=%d wTrue=%.1f 总权重=%.1f "
+                                                        "百分位=%.3f（均匀应 0.5）\n",
+                                                        trueBin, wT, tot,
+                                                        tot > 0.0 ? belowC / tot : 1.0);
+                                        }
                                     }
                                 }
                             }
@@ -7178,8 +7215,12 @@ int main(int argc, char** argv) {
         if (done > 0) {
             std::printf("BC 模型：真牌权重百分位均值 %.1f%%（均匀=50%%）| 落入前 1%%: %d/%d，前 10%%: %d/%d\n",
                         100.0 * bcPctSum / done, bcTop1, done, bcTop10, done);
-            std::printf("粗强度桶：真牌所在档的后验质量排位（1 - 档内质量）均值 %.1f%% | 落入后验质量前 10%%: %d/%d\n",
+            std::printf("粗强度桶（联合表路径）：真牌权重百分位均值 %.1f%% | 前 10%%: %d/%d\n",
                         100.0 * coarsePctSum / done, coarseTop10, done);
+            if (wireN > 0) {
+                std::printf("★实际部署路径 riverRangeAt：真牌权重百分位均值 %.1f%% | 前 10%%: %d/%d\n",
+                            100.0 * wirePctSum / wireN, wireTop10, wireN);
+            }
         }
         std::printf("\n判读：百分位均值远高于 50%% ⇒ 后验真的把对手的真实底牌排到了前面 ⇒ 可用作范围先验。\n");
         return 0;

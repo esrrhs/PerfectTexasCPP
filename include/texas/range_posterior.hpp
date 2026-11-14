@@ -25,9 +25,22 @@
 namespace texas {
 
 // 通用实现：combos 是求解器的候选手牌列表（顺序必须一致），boardN 是公共牌张数。
+// observedKind：-1 = 只用历史里的动作；>=0 = 历史为空时用这个观测动作类型
+// （0=fold, 1=check/call, 2=bet/raise）。
 std::vector<float> rangeFromHistory(const HUState& s, int heroSeat,
                                     const std::vector<std::pair<Card, Card>>& combos,
-                                    int boardN);
+                                    int boardN, int observedKind = -1);
+
+// 观测线 → 对手范围后验（**联合表路径**，实测判别力 80.1%，随机是 50%）。
+// actionKind：0 = fold，1 = check/call，2 = bet/raise（与密度表的 kind 同义）。
+// 权重 ∝ J[street][kind][bin]（单个观测动作时，等价于 P(bin)·P(kind|bin)）。
+//
+// ★ 为什么不用 BC 模型路径：实测真值打分里，BC 模型把真牌排在 47.9%（= 随机），
+//   而联合表排在 80.1%。**聚合行为统计比个体行为模型更适合做范围推断**
+//   （NN 的 softmax 被状态特征主导，对底牌的区分被稀释）。
+std::vector<float> rangeWeightsFromJoint(const HUState& s, int targetSeat, int actionKind,
+                                         const std::vector<std::pair<Card, Card>>& combos,
+                                         int boardN);
 
 // 河牌（1081 combo）与转牌（1128 combo）的便捷封装。
 std::vector<float> riverRangeFromHistory(const HUState& s, int heroSeat);

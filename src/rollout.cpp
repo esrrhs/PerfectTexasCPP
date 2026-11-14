@@ -1,3 +1,4 @@
+#include "texas/range_posterior.hpp"
 #include "texas/rollout.hpp"
 
 #include <torch/torch.h>
@@ -22,7 +23,16 @@ namespace texas {
 // 默认关闭（训练里对手是自身策略，经验模型只对 Slumbot 有意义）。
 static bool gEmpiricalRange = false;
 
+// R64 M5-c：范围先验的**来源**开关。
+//   true  = 联合表路径（slumbot-joint 从 264k 个真实动作拟合的 P(动作|强度桶)）
+//           —— 真值打分判别力 **80.1%**（均匀 50%）
+//   false = BC 行为克隆模型路径 —— 真值打分判别力 **47.9%（= 随机）**
+// ⇒ 默认走联合表。历史「部署期 CFR 对手臂外部为负」的根因很可能就是
+//   当时用的是无判别力的模型路径（解算器面对近乎均匀的范围）。
+static bool gJointRange = true;
+
 void setEmpiricalRangeModel(bool on) { gEmpiricalRange = on; }
+void setJointRangeModel(bool on) { gJointRange = on; }
 
 namespace {
 
@@ -784,8 +794,18 @@ std::vector<float> riverRangeFor(const HUState& now, int targetSeat, const Range
                                  const nn::Actor* actor) {
     const std::vector<RiverCombo> combos = riverCombos(now);
     std::vector<float> w(combos.size(), 1.0f);
-    if (actor == nullptr || now.boardN < 5) return w;
+    if (now.boardN < 5) return w;
     if (!last.valid || last.slot < 0 || last.pre.finished || last.pre.toAct != targetSeat) return w;
+
+    // R64 M5-c：联合表路径（默认）—— 不需要 BC 模型
+    if (gJointRange) {
+        const int kind = (last.slot == kSlotFold) ? 0 : (last.slot == kSlotCheckCall ? 1 : 2);
+        std::vector<std::pair<Card, Card>> pairs;
+        pairs.reserve(combos.size());
+        for (const auto& c : combos) pairs.emplace_back(c.c0, c.c1);
+        return rangeWeightsFromJoint(now, targetSeat, kind, pairs, 5);
+    }
+    if (actor == nullptr) return w;
 
     LegalMove olm[kNumActions];
     const int on = legalMoves(last.pre, olm);
@@ -842,7 +862,17 @@ std::vector<float> turnRangeFor(const HUState& now, int targetSeat, const RangeO
                                 const nn::Actor* actor) {
     const std::vector<TurnCombo> combos = turnCombos(now);
     std::vector<float> w(combos.size(), 1.0f);
-    if (actor == nullptr || now.boardN < 4) return w;
+    if (now.boardN < 4) return w;
+
+    // R64 M5-c：联合表路径（默认）
+    if (gJointRange) {
+        const int kind = (last.slot == kSlotFold) ? 0 : (last.slot == kSlotCheckCall ? 1 : 2);
+        std::vector<std::pair<Card, Card>> pairs;
+        pairs.reserve(combos.size());
+        for (const auto& c : combos) pairs.emplace_back(c.c0, c.c1);
+        return rangeWeightsFromJoint(now, targetSeat, kind, pairs, 4);
+    }
+    if (actor == nullptr) return w;
     if (!last.valid || last.slot < 0 || last.pre.finished || last.pre.toAct != targetSeat) return w;
 
     LegalMove olm[kNumActions];
