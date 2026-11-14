@@ -4954,16 +4954,21 @@ struct BlueprintMeta {
     int raiseCap = texas::kDefaultRaiseCap;
     int recall = 0;          // 1 = 压缩完美召回（每街 2 bit 加注历史入 key）
     int slim = 0;            // 1 = 瘦 key（底池桶/跨街历史不入 key，R2 对照）
+    // R64：potentially-aware 牌力桶（抽象口径的一部分，必须随表持久化，
+    // 否则 train/br/distill 会对同一张表用不同口径解释 → 读数不可比）
+    int paStreet = -1;             // 覆盖哪一街（-1 = 用现状抽象）
+    std::string paTablePath;       // 势能桶表路径（空 = 不用）
 };
 
 bool writeBlueprintMeta(const std::string& dir, const BlueprintMeta& m) {
     FILE* f = std::fopen((dir + "/meta.txt").c_str(), "w");
     if (!f) return false;
     std::fprintf(f,
-                 "iters %llu\nseed %llu\nbuckets %d\nraise_cap %d\nrecall %d\nslim %d\nstride %d\n",
+                 "iters %llu\nseed %llu\nbuckets %d\nraise_cap %d\nrecall %d\nslim %d\nstride %d\n"
+                 "pa_street %d\npa_table %s\n",
                  static_cast<unsigned long long>(m.iters),
                  static_cast<unsigned long long>(m.seed), m.buckets, m.raiseCap, m.recall, m.slim,
-                 texas::kAbstractStride);
+                 texas::kAbstractStride, m.paStreet, m.paTablePath.c_str());
     std::fclose(f);
     return true;
 }
@@ -4984,6 +4989,15 @@ bool readBlueprintMetaFile(const std::string& path, BlueprintMeta& m) {
         else if (std::strcmp(k, "recall") == 0) m.recall = static_cast<int>(v);
         else if (std::strcmp(k, "slim") == 0) m.slim = static_cast<int>(v);
         else if (std::strcmp(k, "stride") == 0 && v != texas::kAbstractStride) return false;
+        else if (std::strcmp(k, "pa_street") == 0) m.paStreet = static_cast<int>(v);
+    }
+    // pa_table 是路径（含 '/' 与 '~'，没有空格），单独按整行读
+    {
+        std::ifstream in2(path);
+        std::string ln;
+        while (std::getline(in2, ln)) {
+            if (ln.rfind("pa_table ", 0) == 0) m.paTablePath = ln.substr(9);
+        }
     }
     return hasIters && hasB && hasR;
 }
@@ -5047,6 +5061,13 @@ int cmdBlueprintTrain(int argc, char** argv) {
     meta.recall = recall;
     meta.slim = slim;
 
+    // ---- R64：potentially-aware 牌力桶的参数（抽象口径的一部分，必须先解析，
+    //      因为 resume 时要跟检查点核对口径是否一致） ----
+    const bool paGiven = argValue(argc, argv, "--pot-aware-table", nullptr) != nullptr;
+    const std::string paPathArg = argStr(argc, argv, "--pot-aware-table", "");
+    meta.paStreet = argInt(argc, argv, "--pot-aware-street", 2 /*ST_TURN*/);
+    if (paGiven) meta.paTablePath = paPathArg;
+
     if (!resumeDir.empty()) {
         BlueprintMeta rm;
         if (!readBlueprintMeta(resumeDir, rm)) {
@@ -5057,6 +5078,21 @@ int cmdBlueprintTrain(int argc, char** argv) {
         if (argValue(argc, argv, "--buckets", nullptr) == nullptr) buckets = rm.buckets;
         if (argValue(argc, argv, "--raise-cap", nullptr) == nullptr) raiseCap = rm.raiseCap;
         if (argValue(argc, argv, "--key-slim", nullptr) == nullptr) slim = rm.slim;
+        // 抽象口径（含 pot-aware 表）必须与检查点一致，否则读数不可比
+        if (!paGiven) {
+            meta.paTablePath = rm.paTablePath;
+            meta.paStreet = rm.paStreet;
+        } else {
+            if (rm.paTablePath != meta.paTablePath) {
+                std::printf("!! 势能桶表不一致：检查点 %s，命令行 %s\n", rm.paTablePath.c_str(),
+                            meta.paTablePath.c_str());
+                return 1;
+            }
+            if (rm.paStreet != meta.paStreet) {
+                std::printf("!! 势能覆盖街不一致：检查点 %d，命令行 %d\n", rm.paStreet, meta.paStreet);
+                return 1;
+            }
+        }
         if (rm.buckets != buckets || rm.raiseCap != raiseCap || rm.slim != slim) {
             std::printf("!! 抽象不一致：检查点 B=%d R=%d slim=%d，命令行 B=%d R=%d slim=%d\n",
                         rm.buckets, rm.raiseCap, rm.slim, buckets, raiseCap, slim);
@@ -5082,6 +5118,8 @@ int cmdBlueprintTrain(int argc, char** argv) {
         meta = rm;
         meta.recall = recall;
         meta.slim = slim;
+        meta.paTablePath = rm.paTablePath;
+        meta.paStreet = rm.paStreet;
         std::printf("blueprint resume: %s @ %llu iters, %u infosets, recall=%d slim=%d\n",
                     resumeDir.c_str(), static_cast<unsigned long long>(rm.iters), tab.size(),
                     recall, slim);
@@ -5094,7 +5132,22 @@ int cmdBlueprintTrain(int argc, char** argv) {
         return 1;
     }
 
+    // ---- R64：potentially-aware 牌力桶（转牌街默认） ----
+    texas::PotAwareTable paTab;
+    const texas::PotAwareTable* paPtr = nullptr;
+    if (!meta.paTablePath.empty()) {
+        if (!paTab.load(meta.paTablePath)) {
+            std::printf("!! 读不到势能桶表: %s\n", meta.paTablePath.c_str());
+            return 1;
+        }
+        paPtr = &paTab;
+        std::printf("pot-aware: 表 %s | 覆盖街=%d | 簇=%d\n", meta.paTablePath.c_str(),
+                    meta.paStreet, paTab.clusters());
+    }
+
     texas::HUNLGame root(&rng, buckets, raiseCap, &sm, recall, slim);
+    root.paTable = paPtr;
+    root.paStreet = meta.paStreet;
     const uint64_t start = meta.iters;
     uint64_t done = 0;
     uint64_t nextSave = (start / saveEvery + 1) * saveEvery;
@@ -5183,6 +5236,27 @@ int cmdBlueprintBr(int argc, char** argv) {
     cfg.raiseCap = raiseCap;
     cfg.recall = recall;
     cfg.slim = slim;
+    // ---- R64：potentially-aware 牌力桶（必须与训练侧同一张表，否则读数不可比） ----
+    texas::PotAwareTable paTab;
+    {
+        const bool paGiven = argValue(argc, argv, "--pot-aware-table", nullptr) != nullptr;
+        std::string paPath = argStr(argc, argv, "--pot-aware-table", "");
+        int paStreet = argInt(argc, argv, "--pot-aware-street", 2 /*ST_TURN*/);
+        if (!paGiven && haveMeta) {
+            paPath = m.paTablePath;
+            paStreet = m.paStreet;
+        }
+        if (!paPath.empty()) {
+            if (!paTab.load(paPath)) {
+                std::printf("!! 读不到势能桶表: %s\n", paPath.c_str());
+                return 1;
+            }
+            cfg.paTable = &paTab;
+            cfg.paStreet = paStreet;
+            std::printf("pot-aware: 表 %s | 覆盖街=%d | 簇=%d\n", paPath.c_str(), paStreet,
+                        paTab.clusters());
+        }
+    }
     cfg.byStreet = hasFlag(argc, argv, "--by-street");
     cfg.bothSeats = !hasFlag(argc, argv, "--one-seat");
     cfg.selfPlayCheck = hasFlag(argc, argv, "--self-play-check");

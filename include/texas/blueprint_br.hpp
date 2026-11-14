@@ -29,6 +29,9 @@ struct BrConfig {
                                 // 双座位收益之和应接近 0，用来校验遍历/结算自洽
     bool byStreet = false;      // 额外按「决策街」分解可利用度（每节点多一次查表）
     uint64_t maxNodesPerSample = 0;  // 0 = 不限；保护性预算
+    // ---- R64：potentially-aware 牌力桶（与训练侧同一张表，保证口径一致） ----
+    const PotAwareTable* paTable = nullptr;  // nullptr = 用现状抽象
+    int paStreet = -1;                        // 覆盖哪一街（-1 = 不覆盖）
 };
 
 struct BrResult {

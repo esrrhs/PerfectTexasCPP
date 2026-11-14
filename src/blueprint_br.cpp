@@ -29,6 +29,8 @@ struct BrCtx {
     int slim = 0;
     int brSeat = 0;
     int brBucket[4] = {0, 0, 0, 0};  // 自洽性检查用：BR 固定底牌在四条街的桶
+    const PotAwareTable* paTable = nullptr;  // R64：potentially-aware 牌力桶
+    int paStreet = -1;
     bool policyMode = false;
     Rng* rng = nullptr;
     std::vector<Combo> combos;
@@ -83,6 +85,11 @@ void prepareSample(BrCtx& c, const HUState& root, int brSeat) {
     for (int st = ST_FLOP; st <= ST_RIVER; ++st) {
         const int boardN = (st == ST_FLOP) ? 3 : (st == ST_TURN ? 4 : 5);
         c.brBucket[st] = sm.postflopBucket(hero7, board, boardN, c.buckets);
+        if (c.paTable && c.paStreet == st) {
+            const Card bh[2] = {hero7[0], hero7[1]};
+            const int b2 = c.paTable->bucketOf(bh, board, boardN);
+            if (b2 >= 0) c.brBucket[st] = b2;
+        }
     }
 
     int totalValid = 0;
@@ -106,6 +113,10 @@ void prepareSample(BrCtx& c, const HUState& root, int brSeat) {
             } else {
                 const int boardN = (st == ST_FLOP) ? 3 : (st == ST_TURN ? 4 : 5);
                 b = sm.postflopBucket(hole, board, boardN, c.buckets);
+                if (c.paTable && c.paStreet == st) {
+                    const int b2 = c.paTable->bucketOf(hole, board, boardN);
+                    if (b2 >= 0) b = b2;
+                }
             }
             if (b < 0 || b >= kMaxGroups) b = kMaxGroups - 1;
             c.bucketOf[st][i] = b;
@@ -293,6 +304,8 @@ BrResult runBlueprintBR(const RegretTable& tab, const BrConfig& cfg) {
     c.policyMode = cfg.selfPlayCheck;
     c.recall = cfg.recall;
     c.slim = cfg.slim;
+    c.paTable = cfg.paTable;
+    c.paStreet = cfg.paStreet;
     buildCombos(c);
 
     double sum0 = 0.0, sq0 = 0.0, sum1 = 0.0, sq1 = 0.0;

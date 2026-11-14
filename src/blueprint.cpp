@@ -154,11 +154,18 @@ int seqFromState(const HUState& s, int raiseCap, uint8_t* out, uint8_t* histOut)
 }
 
 bool queryBlueprint(const HUState& s, const RegretTable& tab, int buckets, int raiseCap,
-                    float* out, int recall, int slim) {
+                    float* out, int recall, int slim,
+                    const PotAwareTable* paTable, int paStreet) {
     uint8_t seq[kMaxStreetSeq] = {};
     uint8_t hist = 0;
     const int seqLen = seqFromState(s, raiseCap, seq, recall ? &hist : nullptr);
-    const int cb = cardBucketOf(s, buckets);
+    int cb = cardBucketOf(s, buckets);
+    if (paTable && paStreet == static_cast<int>(s.street)) {
+        const Card hole[2] = {s.hole[s.toAct][0], s.hole[s.toAct][1]};
+        const Card board[4] = {s.board[0], s.board[1], s.board[2], s.board[3]};
+        const int b2 = paTable->bucketOf(hole, board, s.boardN);
+        if (b2 >= 0) cb = b2;
+    }
     const uint64_t key = packInfoset(s.street, s.pot(), cb, seq, seqLen, s.toAct,
                                      recall ? hist : 0, slim);
     bool legal[kAbstractStride] = {};
@@ -197,10 +204,12 @@ static int slotForAbstractRaise(const HUState& s, int amount) {
 }
 
 bool abstractToSlots(const HUState& s, const RegretTable& tab, int buckets, int raiseCap,
-                     float* target, int recall, int slim) {
+                     float* target, int recall, int slim,
+                     const PotAwareTable* paTable, int paStreet) {
     for (int i = 0; i < kNumActions; ++i) target[i] = 0.0f;
     float abs[kAbstractStride] = {};
-    const bool trained = queryBlueprint(s, tab, buckets, raiseCap, abs, recall, slim);
+    const bool trained =
+        queryBlueprint(s, tab, buckets, raiseCap, abs, recall, slim, paTable, paStreet);
     AbstractMove am[kAbstractStride];
     const int n = legalAbstract(s, raiseCap, am);
     for (int i = 0; i < n; ++i) {
@@ -228,9 +237,10 @@ bool abstractToSlots(const HUState& s, const RegretTable& tab, int buckets, int 
 }
 
 Move sampleBlueprintMove(const HUState& s, const RegretTable& tab, int buckets, int raiseCap,
-                         Rng& rng, float temp, int recall, int slim) {
+                         Rng& rng, float temp, int recall, int slim,
+                         const PotAwareTable* paTable, int paStreet) {
     float abs[kAbstractStride] = {};
-    queryBlueprint(s, tab, buckets, raiseCap, abs, recall, slim);
+    queryBlueprint(s, tab, buckets, raiseCap, abs, recall, slim, paTable, paStreet);
     AbstractMove am[kAbstractStride];
     const int n = legalAbstract(s, raiseCap, am);
     if (n <= 0) {

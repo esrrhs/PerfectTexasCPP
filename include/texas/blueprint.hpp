@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "texas/bp_abstract.hpp"
 #include "texas/hu.hpp"
 #include "texas/strength.hpp"
 
@@ -212,6 +213,13 @@ struct HUNLGame {
     // 会成为吞吐瓶颈，所以按 (座位, 街) 缓存在 Game 里，clone 时随状态一起带走。
     mutable int bucketCache[2][4] = {{-1, -1, -1, -1}, {-1, -1, -1, -1}};
 
+    // ---- R64：potentially-aware 牌力桶（路线 C 的支柱 A） ----
+    // paTable 非空且 paStreet == 当前街时，该街的牌力桶改用势能分层表
+    // （强度组 × 组内势能簇），而不是现状的「当前强度分位」桶。
+    // 指针在 clone()（= *this 拷贝）时自动带上 ✓。
+    const PotAwareTable* paTable = nullptr;
+    int paStreet = -1;  // 覆盖哪一街；-1 = 不覆盖（默认保持现状抽象）
+
     HUNLGame() = default;
     HUNLGame(Rng* r, int B, int cap, StrengthModel* m, int rec = 0, int sl = 0)
         : rng(r), buckets(B), raiseCap(cap), recall(rec), slim(sl), sm(m) {}
@@ -243,6 +251,12 @@ struct HUNLGame {
         int cb = bucketCache[p][state.street];
         if (cb < 0) {
             cb = cardBucketOf(state, buckets);
+            if (paTable && paStreet == static_cast<int>(state.street)) {
+                const Card hole[2] = {state.hole[p][0], state.hole[p][1]};
+                const Card board[4] = {state.board[0], state.board[1], state.board[2], state.board[3]};
+                const int b2 = paTable->bucketOf(hole, board, state.boardN);
+                if (b2 >= 0) cb = b2;
+            }
             bucketCache[p][state.street] = cb;
         }
         return packInfoset(state.street, state.pot(), cb, seq, seqLen, state.toAct,
@@ -276,17 +290,20 @@ struct HUNLGame {
 // 查表：对一个独立 HUState 输出 blueprint 平均策略（抽象动作分布，长度 kAbstractStride）。
 // 返回 false 表示该 infoset 未被训练过（输出均匀）。
 bool queryBlueprint(const HUState& s, const RegretTable& tab, int buckets, int raiseCap,
-                    float* out, int recall = 0, int slim = 0);
+                    float* out, int recall = 0, int slim = 0,
+                    const PotAwareTable* paTable = nullptr, int paStreet = -1);
 
 // 蒸馏槽映射（计划书 §4.2）：把 5 个抽象动作的概率质量投到 19 个 actor 槽。
 // fold/check-call/all-in 直接对位；两个 pot 比例加注按其真实金额落入 legalMoves
 // 的尺寸带（带内金额任意，槽只表示量级），找不到覆盖带时取最近的带。
 // 输出 target[kNumActions]，非法槽为 0、总和为 1。
 bool abstractToSlots(const HUState& s, const RegretTable& tab, int buckets, int raiseCap,
-                     float* target, int recall = 0, int slim = 0);
+                     float* target, int recall = 0, int slim = 0,
+                     const PotAwareTable* paTable = nullptr, int paStreet = -1);
 
 // 部署/采样翻译（计划书 §4.3）：按平均策略采样抽象动作，返回对应的真实 Move。
 Move sampleBlueprintMove(const HUState& s, const RegretTable& tab, int buckets, int raiseCap,
-                         Rng& rng, float temp = 1.0f, int recall = 0, int slim = 0);
+                         Rng& rng, float temp = 1.0f, int recall = 0, int slim = 0,
+                         const PotAwareTable* paTable = nullptr, int paStreet = -1);
 
 }  // namespace texas
