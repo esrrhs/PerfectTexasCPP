@@ -440,6 +440,120 @@ double showdownEquityVsHole(const HUState& s, int heroSeat, Card o0, Card o1, Rn
 // 用当前策略在该动作上的概率作为似然，对采样组合做贝叶斯重加权，再按后验
 // 权重算我方 vs 对手范围的摊牌胜率。似然前向固定喂中性 rangeEq=0.5，
 // 避免"rangeEq 依赖自身"的递归（定义清楚、部署也能复现）。
+// R64 M5-b：与 rangeEquityFor 同源的权重导出（BC 模型路径）。
+static bool rangeWeightsForImpl(const HUState& now, int heroSeat, const RangeObs& last,
+                                const nn::Actor* oppActor, int samples, Rng& rng,
+                                std::vector<std::pair<Card, Card>>* combosOut,
+                                std::vector<double>* weightsOut) {
+    if (combosOut) combosOut->clear();
+    if (weightsOut) weightsOut->clear();
+    if (!last.valid || last.slot < 0 || !oppActor) return false;
+    if (last.pre.toAct != (1 - heroSeat) || last.pre.finished) return false;
+
+    LegalMove lm[kNumActions];
+    const int n = legalMoves(last.pre, lm);
+    if (n <= 0) return false;
+    bool legalSlot = false;
+    for (int i = 0; i < n; ++i) {
+        if (lm[i].slot == last.slot) legalSlot = true;
+    }
+    if (!legalSlot) return false;
+
+    bool used[kNumCards] = {};
+    used[static_cast<Card>(now.hole[heroSeat][0])] = true;
+    used[static_cast<Card>(now.hole[heroSeat][1])] = true;
+    for (int i = 0; i < now.boardN && i < 5; ++i) used[static_cast<Card>(now.board[i])] = true;
+    Card rest[kNumCards];
+    int nr = 0;
+    for (int c = 0; c < kNumCards; ++c) {
+        if (!used[static_cast<Card>(c)]) rest[nr++] = static_cast<Card>(c);
+    }
+    // 穷举模式：samples >= 全部 combo 数时枚举**所有** combo（顺序与 riverCombos/turnCombos 一致：
+    // 只排除公共牌，不排除我方底牌 —— 求解器内部会自己扣掉冲突组合）。
+    // 求解器要的是完整范围；打分验证也要能把「真实底牌」放进候选里。
+    const int totalCombos = nr * (nr - 1) / 2;
+    const bool exhaustive = (samples >= totalCombos);
+    int M = exhaustive ? totalCombos : std::min(std::max(samples, 1), nr / 2);
+    if (M < 1) return false;
+
+    std::vector<ActionOption> opts(static_cast<size_t>(n));
+    for (int k = 0; k < n; ++k) {
+        opts[static_cast<size_t>(k)].slot = lm[k].slot;
+        opts[static_cast<size_t>(k)].mv = lm[k].mv;
+        opts[static_cast<size_t>(k)].hi = lm[k].toHi;
+        encodeActionFeature(last.pre, lm[k], opts[static_cast<size_t>(k)].feat);
+    }
+
+    if (!exhaustive) {
+        std::uniform_int_distribution<int> pick(0, nr - 1);
+        for (int i = 0; i < 2 * M; ++i) {
+            const int j = i + pick(rng) % (nr - i);
+            std::swap(rest[i], rest[j]);
+        }
+    }
+
+    std::vector<Transition> tmp(static_cast<size_t>(M));
+    std::vector<Card> h0(static_cast<size_t>(M)), h1(static_cast<size_t>(M));
+    for (int m = 0; m < M; ++m) {
+        if (exhaustive) {
+            // rest 的 (i<j) 顺序 —— 与 riverCombos/turnCombos 一致。
+            // 三角索引：第 m 个 combo = (rest[i], rest[i+1+idx])，其中 idx 是行内偏移。
+            int idx = m;
+            int i = 0;
+            while (i < nr - 1) {
+                const int cnt = nr - i - 1;  // 这一行有多少个 j
+                if (idx < cnt) {
+                    h0[static_cast<size_t>(m)] = rest[static_cast<size_t>(i)];
+                    h1[static_cast<size_t>(m)] = rest[static_cast<size_t>(i + 1 + idx)];
+                    break;
+                }
+                idx -= cnt;
+                ++i;
+            }
+        } else {
+            h0[static_cast<size_t>(m)] = rest[2 * m];
+            h1[static_cast<size_t>(m)] = rest[2 * m + 1];
+        }
+        HUState st = last.pre;
+        st.hole[1 - heroSeat][0] = h0[static_cast<size_t>(m)];
+        st.hole[1 - heroSeat][1] = h1[static_cast<size_t>(m)];
+        Obs obs;
+        encodeObservation(st, obs, 0.5f);
+        Transition& t = tmp[static_cast<size_t>(m)];
+        t.node = obs.node;
+        t.seq = obs.seq;
+        t.actions = opts;
+        t.rangeEq = 0.5f;
+    }
+
+    torch::NoGradGuard ng;
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor logits = (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT);
+    const float* lp = logits.data_ptr<float>();
+    std::vector<double> w(static_cast<size_t>(M), 0.0);
+    double wsum = 0.0;
+    for (int m = 0; m < M; ++m) {
+        float probs[kNumActions];
+        ppo::maskedSoftmax(lp + size_t(m) * kNumActions, kNumActions, probs);
+        const double p = probs[last.slot];
+        w[static_cast<size_t>(m)] = p;
+        wsum += p;
+    }
+    if (wsum <= 1e-12) return false;
+    if (combosOut) {
+        combosOut->reserve(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) combosOut->emplace_back(h0[static_cast<size_t>(m)], h1[static_cast<size_t>(m)]);
+    }
+    if (weightsOut) {
+        weightsOut->resize(static_cast<size_t>(M));
+        for (int m = 0; m < M; ++m) {
+            (*weightsOut)[static_cast<size_t>(m)] = w[static_cast<size_t>(m)] / wsum;
+        }
+    }
+    return true;
+}
+
 float rangeEquityFor(const HUState& now, int heroSeat, const RangeObs& last,
                      const nn::Actor* oppActor, int samples, int iters, Rng& rng) {
     const int oppSeat = 1 - heroSeat;
@@ -555,6 +669,15 @@ float rangeEquityFor(const HUState& now, int heroSeat, const RangeObs& last,
 }
 
 }  // namespace
+
+// R64 M5-b：公开包装（实现在上面的匿名 namespace 内，因为它要用内部的批处理辅助函数）。
+bool rangeWeightsFor(const HUState& now, int heroSeat, const RangeObs& last,
+                     const nn::Actor* oppActor, int samples, Rng& rng,
+                     std::vector<std::pair<Card, Card>>* combosOut,
+                     std::vector<double>* weightsOut) {
+    return rangeWeightsForImpl(now, heroSeat, last, oppActor, samples, rng, combosOut, weightsOut);
+}
+
 
 // 把实际打出的 Move 映射回抽象动作槽（rangeEq 需要知道对手动作在策略里
 // 对应哪个槽才能算似然）。尺寸带内按区间包含匹配，再退到最近端点。

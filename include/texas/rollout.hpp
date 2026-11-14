@@ -487,6 +487,18 @@ int slotOfMove(const HUState& s, const Move& mv);
 // 部署期：把 rangeEq 的对手似然换成"Slumbot 经验范围模型"（见 rollout.cpp）。
 void setEmpiricalRangeModel(bool on);
 
+// R64 M5-b：导出逐 combo 的似然权重（观测线 → 对手范围后验的核）。
+// 与 rangeEquityFor 同一套计算（BC 模型路径下是**一次批量前向**），
+// 区别只在于额外把权重与对应的候选手牌吐出来，供 CFR 求解器的 oppRange 用。
+// 权重已归一化；combosOut 与 weightsOut 一一对应。
+//
+// ⚠️ 注意：BC 模型路径的条件是「对手的**最后一个**动作」（RangeObs.pre + slot），
+// 不是整条观测线 —— 这是 robopoker「world(adapt_safe)」的近似版。
+bool rangeWeightsFor(const HUState& now, int heroSeat, const RangeObs& last,
+                     const nn::Actor* oppActor, int samples, Rng& rng,
+                     std::vector<std::pair<Card, Card>>* combosOut,
+                     std::vector<double>* weightsOut);
+
 float rangeEquityAt(const HUState& now, int heroSeat, const RangeObs& last,
                     const nn::Actor* oppActor, int samples, int iters, Rng& rng);
 

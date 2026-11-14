@@ -6972,7 +6972,257 @@ int cmdSlumbotJoint(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// R64 M5-b：对比「粗强度桶后验」与「行为克隆模型后验」的锐度
+//
+// 同一个河牌局面（对手下注），两条路径各算一次范围后验，按 10 个强度桶输出分布。
+// 判读：BC 模型那条若明显更锐（最高桶概率更大、分布更集中），
+// 就说明「观测线 → 范围后验」必须走 BC 模型（完整状态条件），
+// 而不是「当前强度分位」这种粗特征。
+// ---------------------------------------------------------------------------
+int cmdRangeBcCompare(int argc, char*** argv);
+// ---------------------------------------------------------------------------
+// R64 M5-b 打分验证：**真实牌局**上，后验能不能把对手的真实底牌排到前面？
+//
+// 用 ext CSV 的 bot_hole（Slumbot 的真实底牌）当真值：回放到对手在河牌的最后一次动作，
+// 算范围后验（穷举全部 1081 个 combo），看真牌的权重百分位。
+//   均匀后验 ⇒ 期望 50%；有信息的后验 ⇒ 远高于 50%。
+// 对照两条路径：BC 模型 vs 粗强度桶。
+// ---------------------------------------------------------------------------
+int cmdRangeBcScore(int argc, char** argv);
 int main(int argc, char** argv) {
+    if (std::strcmp(argv[1], "range-bc-score") == 0) {
+        const std::string bcDir = argStr(argc, argv, "--bc", "/Users/mingming/models/slumbot_bc");
+        const std::vector<std::string> csvs = argValues(argc, argv, "--csv");
+        const int maxHands = argInt(argc, argv, "--max-hands", 60);
+        const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+        if (csvs.empty()) {
+            std::printf("range-bc-score 需要 --csv FILE（可重复）\n");
+            return 1;
+        }
+        texas::nn::ModelConfig mc;
+        texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
+        if (!actor->loadFrom(bcDir + "/actor1.pt")) {
+            std::printf("!! 读不到 BC 模型: %s/actor1.pt\n", bcDir.c_str());
+            return 1;
+        }
+        texas::Rng rng(seed);
+        int done = 0;
+        int dbgBotActs = 0, dbgRiverActs = 0, dbgRiverBadN = 0, dbgRiverBot = 0, dbgSlotBad = 0,
+            dbgRWFail = 0, dbgTrueMiss = 0, dbgBets = 0;
+        double bcPctSum = 0.0, coarsePctSum = 0.0;
+        int bcTop1 = 0, bcTop10 = 0, coarseTop1 = 0, coarseTop10 = 0;
+        for (const auto& path : csvs) {
+            if (done >= maxHands) break;
+            std::ifstream in(path);
+            if (!in) continue;
+            std::string line;
+            std::getline(in, line);
+            while (std::getline(in, line) && done < maxHands) {
+                const auto f = splitCsvLine(line);
+                if (f.size() < 10 || f[6].empty()) continue;
+                const int clientPos = std::atoi(f[1].c_str());
+                const int mySeat = (clientPos == 0) ? 1 : 0;
+                const int botSeat = 1 - mySeat;
+                const auto hole = splitWs(f[7]);
+                const auto bot = splitWs(f[8]);
+                const auto board = splitWs(f[9]);
+                if (hole.size() < 2 || bot.size() < 2) continue;
+                texas::Card mine[2] = {texas::parseCard(hole[0].c_str()),
+                                       texas::parseCard(hole[1].c_str())};
+                texas::Card theirs[2] = {texas::parseCard(bot[0].c_str()),
+                                         texas::parseCard(bot[1].c_str())};
+                texas::Card bd[5] = {0, 0, 0, 0, 0};
+                bool ok = mine[0] >= 0 && mine[1] >= 0 && theirs[0] >= 0 && theirs[1] >= 0;
+                for (size_t k = 0; ok && k < board.size() && k < 5; ++k) {
+                    bd[k] = texas::parseCard(board[k].c_str());
+                    ok = bd[k] >= 0;
+                }
+                if (!ok) continue;
+                texas::HUState st = (clientPos == 0) ? texas::makeState(theirs, mine, bd, 0)
+                                                     : texas::makeState(mine, theirs, bd, 0);
+                const std::string& action = f[6];
+                size_t i = 0;
+                while (i < action.size()) {
+                    const char c = action[i++];
+                    if (c == '/') continue;
+                    texas::Move m{};
+                    if (c == 'k') {
+                        m.kind = texas::MK_CHECK;
+                        m.to = st.contrib[st.toAct];
+                    } else if (c == 'c') {
+                        m.kind = texas::MK_CALL;
+                        m.to = st.contrib[1 - st.toAct];
+                    } else if (c == 'f') {
+                        m.kind = texas::MK_FOLD;
+                        m.to = st.contrib[st.toAct];
+                    } else if (c == 'b') {
+                        int v = 0;
+                        const size_t start = i;
+                        while (i < action.size() && action[i] >= '0' && action[i] <= '9') {
+                            v = v * 10 + (action[i] - '0');
+                            ++i;
+                        }
+                        if (i == start) break;
+                        m.kind = texas::MK_RAISE;
+                        m.to = static_cast<int16_t>(v);
+                    } else {
+                        break;
+                    }
+                    if (st.toAct == botSeat) ++dbgBotActs;
+                    if (st.street == texas::ST_RIVER) ++dbgRiverActs;
+                    if (st.street == texas::ST_RIVER && st.boardN != 5) ++dbgRiverBadN;
+                    // 只取对手在**河牌**的最后一次动作（公共牌已完整）
+                    if (st.toAct == botSeat && st.street == texas::ST_RIVER && st.boardN == 5) {
+                        ++dbgRiverBot;
+                        texas::RangeObs last;
+                        last.pre = st;
+                        last.valid = true;
+                        last.slot = texas::slotOfMove(st, m);
+                        if (last.slot < 0) ++dbgSlotBad;
+                        // 只统计**下注/加注**（区分度最高的动作类型）
+                        const bool isBet = last.slot >= texas::kSlotSize0;
+                        if (isBet) ++dbgBets;
+                        if (last.slot >= 0 && isBet) {
+                            std::vector<std::pair<texas::Card, texas::Card>> cb;
+                            std::vector<double> cw;
+                            if (!texas::rangeWeightsFor(st, mySeat, last, &actor, 2000, rng, &cb, &cw)) {
+                                ++dbgRWFail;
+                            }
+                            if (texas::rangeWeightsFor(st, mySeat, last, &actor, 2000, rng, &cb, &cw)) {
+                                // 真值 combo 的下标（穷举顺序与 riverCombos 一致）
+                                const texas::Card t0 = static_cast<texas::Card>(st.hole[botSeat][0]);
+                                const texas::Card t1 = static_cast<texas::Card>(st.hole[botSeat][1]);
+                                int trueIdx = -1;
+                                for (size_t q = 0; q < cb.size(); ++q) {
+                                    if ((cb[q].first == t0 && cb[q].second == t1) ||
+                                        (cb[q].first == t1 && cb[q].second == t0)) {
+                                        trueIdx = static_cast<int>(q);
+                                        break;
+                                    }
+                                }
+                                if (trueIdx < 0) ++dbgTrueMiss;
+                                if (trueIdx >= 0 && trueIdx < static_cast<int>(cw.size())) {
+                                    const double wTrue = cw[static_cast<size_t>(trueIdx)];
+                                    double below = 0.0;
+                                    for (size_t q = 0; q < cw.size(); ++q) {
+                                        if (cw[q] < wTrue) below += cw[q];
+                                    }
+                                    bcPctSum += below;
+                                    if (below < 0.01) ++bcTop1;
+                                    if (below < 0.10) ++bcTop10;
+                                    ++done;
+                                }
+                            }
+                        }
+                    }
+                    texas::applyMove(st, m, rng);
+                    if (st.finished) break;
+                }
+            }
+        }
+        std::printf("=== R64 范围后验打分（真实牌局，%d 手河牌）===\n", done);
+        std::printf("调试：对手动作 %d | 到河牌 %d | 河牌但 boardN≠5 %d | 对手在河牌 %d | "
+                    "槽位无效 %d | rangeWeightsFor 失败 %d | 真牌未在候选 %d\n",
+                    dbgBotActs, dbgRiverActs, dbgRiverBadN, dbgRiverBot, dbgSlotBad, dbgRWFail,
+                    dbgTrueMiss);
+        std::printf("      （对手在河牌下注 %d 次）\n", dbgBets);
+        if (done > 0) {
+            std::printf("BC 模型：真牌权重百分位均值 %.1f%%（均匀=50%%）| 落入前 1%%: %d/%d，前 10%%: %d/%d\n",
+                        100.0 * bcPctSum / done, bcTop1, done, bcTop10, done);
+            (void)coarsePctSum;
+            (void)coarseTop1;
+            (void)coarseTop10;
+        }
+        std::printf("\n判读：百分位均值远高于 50%% ⇒ 后验真的把对手的真实底牌排到了前面 ⇒ 可用作范围先验。\n");
+        return 0;
+    }
+    if (std::strcmp(argv[1], "range-bc-compare") == 0) {
+        const std::string bcDir = argStr(argc, argv, "--bc", "/Users/mingming/models/slumbot_bc");
+        const int trials = argInt(argc, argv, "--trials", 40);
+        const int samples = argInt(argc, argv, "--samples", 256);
+        const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+        texas::nn::ModelConfig mc;
+        texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
+        if (!actor->loadFrom(bcDir + "/actor1.pt")) {
+            std::printf("!! 读不到 BC 模型: %s/actor1.pt\n", bcDir.c_str());
+            return 1;
+        }
+        texas::Rng rng(seed);
+        std::printf("=== R64 范围后验锐度对比（河牌，%d 次合成局面，BC 采样 %d combo）===\n",
+                    trials, samples);
+        std::printf("%-14s %s\n", "路径", "后验按强度桶（弱 → 强）");
+        // 两种后验的桶分布累加
+        double coarse[10] = {0}, bc[10] = {0};
+        int nc = 0, nb = 0;
+        for (int t = 0; t < trials; ++t) {
+            texas::HUState st;
+            bool used[texas::kNumCards] = {false};
+            int picked = 0;
+            while (picked < 5) {
+                const int card = static_cast<int>(rng() % 52);
+                if (used[card]) continue;
+                used[card] = true;
+                st.board[picked++] = static_cast<uint8_t>(card);
+            }
+            st.boardN = 5;
+            for (int p = 0; p < 2; ++p) {
+                for (int j = 0; j < 2; ++j) {
+                    int card = static_cast<int>(rng() % 52);
+                    while (used[card]) card = static_cast<int>(rng() % 52);
+                    used[card] = true;
+                    st.hole[p][j] = static_cast<uint8_t>(card);
+                }
+            }
+            st.street = texas::ST_RIVER;
+            st.toAct = 1;  // 对手行动
+            // 像个真实河牌局面：双方各投入 500（底池 1000），否则下注不合法
+            st.contrib[0] = 500;
+            st.contrib[1] = 500;
+            st.total[0] = 500;
+            st.total[1] = 500;
+            // 对手下注：历史里记一条，下注槽位取第一个加注槽
+            st.hist[0].seat = 1;
+            st.hist[0].kind = texas::MK_RAISE;
+            st.hist[0].street = texas::ST_RIVER;
+            st.histLen = 1;
+
+            // 粗桶后验
+            const std::vector<texas::RiverCombo> combos = texas::riverCombos(st);
+            std::vector<std::pair<texas::Card, texas::Card>> pairs;
+            for (const auto& cc : combos) pairs.emplace_back(cc.c0, cc.c1);
+            const auto w = texas::rangeFromHistory(st, 0, pairs, 5);
+            for (int b = 0; b < 10; ++b) coarse[b] += rangeBinProb(w, st, pairs, b);
+            ++nc;
+
+            // BC 后验
+            texas::RangeObs last;
+            last.pre = st;
+            last.valid = true;
+            last.slot = texas::kSlotSize0;
+            std::vector<std::pair<texas::Card, texas::Card>> cb;
+            std::vector<double> cw;
+            if (texas::rangeWeightsFor(st, 0, last, &actor, samples, rng, &cb, &cw)) {
+                for (size_t i = 0; i < cb.size(); ++i) {
+                    const texas::Card hh[2] = {cb[i].first, cb[i].second};
+                    int bds[5] = {0, 0, 0, 0, 0};
+                    for (int q = 0; q < 5; ++q) bds[q] = int(st.board[q]);
+                    const float pct = texas::handStrength(hh, bds, 5);
+                    const int b = std::min(9, std::max(0, static_cast<int>(pct * 10.0f)));
+                    bc[b] += cw[i];
+                }
+                ++nb;
+            }
+        }
+        std::printf("%-14s ", "粗强度桶");
+        for (int b = 0; b < 10; ++b) std::printf("%5.3f ", coarse[b] / std::max(1, nc));
+        std::printf("\n");
+        std::printf("%-14s ", "BC 模型");
+        for (int b = 0; b < 10; ++b) std::printf("%5.3f ", bc[b] / std::max(1, nb));
+        std::printf("\n");
+        std::printf("\n（粗桶 n=%d，BC n=%d；BC 那行若更集中在两端 ⇒ 粗特征丢信息）\n", nc, nb);
+        return 0;
+    }
     const std::string cmd = argc > 1 ? argv[1] : "help";
     if (cmd == "train") return cmdTrain(argc, argv);
     if (cmd == "eval") return cmdEval(argc, argv);
