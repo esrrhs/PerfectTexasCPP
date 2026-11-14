@@ -25,81 +25,112 @@ const std::vector<std::array<uint8_t, 4>>& suitPerms() {
     return p;
 }
 
-// n 张牌按 (rank, suit) 排序后打包成 6 bit/张（不带 isHole），用于「牌面集合」的规范形。
-uint64_t packSortedSet(const Card* cards, int n, const std::array<uint8_t, 4>& perm) {
-    uint8_t tmp[8][2];
-    int m = 0;
+// 花色等变的规范形（**不含任何花色标签**）。
+//
+// v1 的写法「取 24 种花色置换下 sorted(π·H) 的字典序最小者」是**错的**：
+// 「按 (rank, suit) 排序」本身就依赖花色标签 —— 同 rank 的牌之间的先后会随置换改变，
+// 所以那个 min 不是花色轨道的不变量：**两个 key 相同的手牌可能并不花色等价**
+// （实测：同 key 的代表手牌与成员手牌 strength 完全相同、组也相同，
+//   但势能直方图 W1 = 2.52 ≠ 0 ⇒ 类里混进了不等价的手牌）。
+//
+// 正确的做法：把「同花色的牌」当作一组（这个划分本身是花色等变的），
+//   组内按 (rank, isHole) 排序，组间按成员序列字典序排序 ——
+//   全程不出现花色标签 ⇒ 规范形在花色置换下严格不变，且真正刻画轨道。
+//
+// 打包：6 张牌各 5 bit（rank 4 + isHole 1）= 30 bit，
+//       外加 6 bit 的「组起始掩码」+ 1 bit 的张数标记 ⇒ 37 bit。
+uint64_t canonicalForm(const int* ranks, const int* suits, const int* flags, int n) {
+    // 收集用到的花色（≤4），顺序无关紧要（后面会重排）
+    int used[4];
+    int nUsed = 0;
     for (int i = 0; i < n; ++i) {
-        tmp[m][0] = static_cast<uint8_t>(cardRank(cards[i]));
-        tmp[m][1] = perm[static_cast<size_t>(cardSuit(cards[i]))];
-        ++m;
-    }
-    for (int i = 1; i < m; ++i) {
-        const uint8_t r = tmp[i][0], s = tmp[i][1];
-        int j = i - 1;
-        while (j >= 0 && (tmp[j][0] > r || (tmp[j][0] == r && tmp[j][1] > s))) {
-            tmp[j + 1][0] = tmp[j][0];
-            tmp[j + 1][1] = tmp[j][1];
-            --j;
+        bool found = false;
+        for (int u = 0; u < nUsed; ++u) {
+            if (used[u] == suits[i]) { found = true; break; }
         }
-        tmp[j + 1][0] = r;
-        tmp[j + 1][1] = s;
+        if (!found && nUsed < 4) used[nUsed++] = suits[i];
     }
-    uint64_t k = 0;
-    for (int i = 0; i < m; ++i) {
-        k = (k << 6) | (static_cast<uint64_t>(tmp[i][0]) << 2) | static_cast<uint64_t>(tmp[i][1]);
-    }
-    return k;
-}
-
-// 7 bit/张：4 bit rank + 2 bit suit + 1 bit isHole。isHole 必须带上 ——
-// 同样的 6 张牌，hole/board 的划分不同就是不同的博弈状态。
-uint64_t packSortedLabeled(const Card* hole, const Card* board, int boardCount,
-                            const std::array<uint8_t, 4>& perm) {
-    uint8_t tmp[8][3];
-    int m = 0;
-    for (int i = 0; i < 2; ++i) {
-        tmp[m][0] = static_cast<uint8_t>(cardRank(hole[i]));
-        tmp[m][1] = perm[static_cast<size_t>(cardSuit(hole[i]))];
-        tmp[m][2] = 1;
-        ++m;
-    }
-    for (int i = 0; i < boardCount; ++i) {
-        tmp[m][0] = static_cast<uint8_t>(cardRank(board[i]));
-        tmp[m][1] = perm[static_cast<size_t>(cardSuit(board[i]))];
-        tmp[m][2] = 0;
-        ++m;
-    }
-    for (int i = 1; i < m; ++i) {
-        const uint8_t r = tmp[i][0], s = tmp[i][1], f = tmp[i][2];
-        int j = i - 1;
-        while (j >= 0 && (tmp[j][0] > r || (tmp[j][0] == r && tmp[j][1] > s))) {
-            tmp[j + 1][0] = tmp[j][0];
-            tmp[j + 1][1] = tmp[j][1];
-            tmp[j + 1][2] = tmp[j][2];
-            --j;
+    // 按花色分组（固定容量，避免动态分配）
+    int grp[4][8];
+    int grpSize[4] = {0, 0, 0, 0};
+    for (int i = 0; i < n; ++i) {
+        for (int u = 0; u < nUsed; ++u) {
+            if (used[u] == suits[i]) {
+                grp[u][grpSize[u]++] = i;
+                break;
+            }
         }
-        tmp[j + 1][0] = r;
-        tmp[j + 1][1] = s;
-        tmp[j + 1][2] = f;
     }
-    uint64_t k = 0;
-    for (int i = 0; i < m; ++i) {
-        k = (k << 7) | (static_cast<uint64_t>(tmp[i][0] & 0xF) << 3) |
-            (static_cast<uint64_t>(tmp[i][1] & 0x3) << 1) | static_cast<uint64_t>(tmp[i][2] & 1);
+    // 组内按 (rank, flag) 排序
+    for (int u = 0; u < nUsed; ++u) {
+        for (int a = 1; a < grpSize[u]; ++a) {
+            const int idx = grp[u][a];
+            const int r = ranks[idx], f = flags[idx];
+            int b = a - 1;
+            while (b >= 0) {
+                const int o = grp[u][b];
+                if (ranks[o] < r || (ranks[o] == r && flags[o] <= f)) break;
+                grp[u][b + 1] = o;
+                --b;
+            }
+            grp[u][b + 1] = idx;
+        }
     }
-    return k;
+    // 组间按成员序列字典序排序（≤4 组，用插入排序 + 干净的比较函数）
+    auto groupLess = [&](int ga, int gb) {
+        const int m = std::min(grpSize[ga], grpSize[gb]);
+        for (int c = 0; c < m; ++c) {
+            const int ia = grp[ga][c], ib = grp[gb][c];
+            if (ranks[ia] != ranks[ib]) return ranks[ia] < ranks[ib];
+            if (flags[ia] != flags[ib]) return flags[ia] < flags[ib];
+        }
+        return grpSize[ga] < grpSize[gb];
+    };
+    int order[4] = {0, 1, 2, 3};
+    for (int a = 1; a < nUsed; ++a) {
+        const int g = order[a];
+        int b = a - 1;
+        while (b >= 0 && groupLess(g, order[b])) {
+            order[b + 1] = order[b];
+            --b;
+        }
+        order[b + 1] = g;
+    }
+    // 打包：成员序列 + 组起始掩码
+    uint64_t key = 0;
+    uint64_t mask = 0;
+    int pos = 0;
+    for (int gi = 0; gi < nUsed; ++gi) {
+        const int g = order[gi];
+        mask |= (1ULL << pos);
+        for (int k = 0; k < grpSize[g]; ++k) {
+            const int idx = grp[g][k];
+            key = (key << 5) |
+                  ((static_cast<uint64_t>(ranks[idx]) & 0xFULL) << 1) |
+                  (static_cast<uint64_t>(flags[idx]) & 1ULL);
+            ++pos;
+        }
+    }
+    key = (key << (n + 1)) | mask | (1ULL << n);
+    return key;
 }
 
 }  // namespace
 
 uint64_t canonicalJointKey(const Card* hole, const Card* board, int boardCount) {
-    uint64_t best = UINT64_MAX;
-    for (const auto& perm : suitPerms()) {
-        const uint64_t k = packSortedLabeled(hole, board, boardCount, perm);
-        if (k < best) best = k;
+    int ranks[8], suits[8], flags[8];
+    const int n = 2 + boardCount;
+    for (int i = 0; i < 2; ++i) {
+        ranks[i] = cardRank(hole[i]);
+        suits[i] = cardSuit(hole[i]);
+        flags[i] = 1;
     }
-    return best;
+    for (int i = 0; i < boardCount; ++i) {
+        ranks[2 + i] = cardRank(board[i]);
+        suits[2 + i] = cardSuit(board[i]);
+        flags[2 + i] = 0;
+    }
+    return canonicalForm(ranks, suits, flags, n);
 }
 
 std::vector<std::array<Card, 4>> canonicalBoardForms() {
@@ -114,12 +145,10 @@ std::vector<std::array<Card, 4>> canonicalBoardForms() {
             for (int d = c + 1; d < 52; ++d)
                 for (int e = d + 1; e < 52; ++e) {
                     b[0] = a; b[1] = c; b[2] = d; b[3] = e;
-                    uint64_t best = UINT64_MAX;
-                    for (const auto& perm : perms) {
-                        const uint64_t kk = packSortedSet(b, 4, perm);
-                        if (kk < best) best = kk;
-                    }
-                    keys.push_back(best);
+                    int ranks[4] = {cardRank(b[0]), cardRank(b[1]), cardRank(b[2]), cardRank(b[3])};
+                    int suits[4] = {cardSuit(b[0]), cardSuit(b[1]), cardSuit(b[2]), cardSuit(b[3])};
+                    int flags[4] = {0, 0, 0, 0};
+                    keys.push_back(canonicalForm(ranks, suits, flags, 4));
                     forms.push_back({b[0], b[1], b[2], b[3]});
                 }
     // 按 key 排序去重，保留第一个代表
@@ -549,6 +578,47 @@ int PotAwareTable::strengthGroup(const Card* hole, const Card* board, int boardC
     if (g < 0) g = 0;
     if (g >= strengthGroups_) g = strengthGroups_ - 1;
     return g;
+}
+
+int PotAwareTable::bucketOf(const Card* hole, const Card* board, int boardCount) const {
+    if (centroids_.empty() && groupCentroids_.empty()) return -1;
+    const StrengthModel& sm = StrengthModel::instance();
+    const int B1 = std::max(1, strengthGroups_);
+    const int B2 = (B1 > 0 && !groupCentroids_.empty())
+                       ? static_cast<int>(groupCentroids_.size()) / B1
+                       : static_cast<int>(centroids_.size());
+
+    const int g = strengthGroupOf(sm, hole, board, boardCount, B1,
+                                  strengthBounds_.empty() ? nullptr : &strengthBounds_);
+    const SparseHist h = turnPotentialHist(sm, hole, board);
+
+    if (scheme_ == 1 && !groupCentroids_.empty()) {
+        // 组内最近质心
+        const size_t base = static_cast<size_t>(g) * B2;
+        double best = 1e18;
+        int bi = 0;
+        for (int j = 0; j < B2; ++j) {
+            const size_t idx = base + static_cast<size_t>(j);
+            if (idx >= groupCentroids_.size()) break;
+            const double d = wasserstein1ToDense(h, groupCentroids_[idx]);
+            if (d < best) {
+                best = d;
+                bi = j;
+            }
+        }
+        return g * B2 + bi;
+    }
+    // 纯势能方案：全局最近质心
+    double best = 1e18;
+    int bi = 0;
+    for (size_t c = 0; c < centroids_.size(); ++c) {
+        const double d = wasserstein1ToDense(h, centroids_[c]);
+        if (d < best) {
+            best = d;
+            bi = static_cast<int>(c);
+        }
+    }
+    return bi;
 }
 
 int PotAwareTable::lookup(const Card* hole, const Card* board, int boardCount) const {

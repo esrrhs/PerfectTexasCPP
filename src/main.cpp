@@ -6063,6 +6063,71 @@ int cmdBpAbstractBuild(int argc, char** argv) {
     }
     std::printf("      表已写入 %s（%zu 类 × %d 簇）\n", outPath.c_str(), tab.size(), clusters);
 
+    // ---- 建表内部自检：内存态（不经过存盘）比对「存的桶号」与「用同一组质心重新指派」 ----
+    {
+        texas::Rng vrng(seed ^ 0x2545F4914F6CDD1DULL);
+        int mism = 0, checked = 0;
+        std::vector<uint64_t> keyVec;
+        std::vector<uint16_t> buckVec;
+        keyVec.reserve(tab.keys().size());
+        buckVec.reserve(tab.buckets().size());
+        for (size_t i = 0; i < tab.keys().size(); ++i) {
+            keyVec.push_back(tab.keys()[i]);
+            buckVec.push_back(tab.buckets()[i]);
+        }
+        for (int i = 0; i < 2000; ++i) {
+            texas::Card cards[6];
+            int picked = 0;
+            while (picked < 6) {
+                const texas::Card c = static_cast<texas::Card>(vrng() % 52);
+                bool dup = false;
+                for (int j = 0; j < picked; ++j) {
+                    if (cards[j] == c) { dup = true; break; }
+                }
+                if (!dup) cards[picked++] = c;
+            }
+            const texas::Card hole[2] = {cards[0], cards[1]};
+            const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+            const uint64_t k = texas::canonicalJointKey(hole, bd, 4);
+            const auto it = std::lower_bound(keyVec.begin(), keyVec.end(), k);
+            if (it == keyVec.end() || *it != k) continue;
+            const size_t idx = static_cast<size_t>(it - keyVec.begin());
+            const int storedSub = static_cast<int>(buckVec[idx]);
+            const texas::SparseHist h = texas::turnPotentialHist(sm, hole, bd);
+            int computed = 0;
+            if (scheme == 1) {
+                const int g = strengthGroupOf(sm, hole, bd, 4, strengthGroups, &sBounds);
+                computed = groupCs[static_cast<size_t>(g)].nearest(h);
+                if (computed < 0) computed = 0;
+            } else {
+                computed = cs.nearest(h);
+            }
+            ++checked;
+            if (computed != storedSub) {
+                ++mism;
+                if (mism <= 3) {
+                    // 直接比对：类代表手牌 vs 评估手牌 的直方图与强度
+                    const size_t eidx = static_cast<size_t>(it - keyVec.begin());
+                    const auto& eb = boards[entries[eidx].board];
+                    const int ehi = entries[eidx].hole;
+                    const texas::Card ehole[2] = {static_cast<texas::Card>(ehi / 52),
+                                                  static_cast<texas::Card>(ehi % 52)};
+                    const texas::SparseHist hRep = texas::turnPotentialHist(sm, ehole, eb.data());
+                    const double pRep = sm.postflopPercentile(ehole, eb.data(), 4);
+                    const double pEval = sm.postflopPercentile(hole, bd, 4);
+                    std::printf("    失配 %d: 代表 strength=%.9f vs 评估 strength=%.9f（差 %.3e）；"
+                                "两组直方图 W1=%.6f；代表组=%d 评估组=%d\n",
+                                mism, pRep, pEval, std::fabs(pRep - pEval),
+                                texas::wasserstein1(hRep, h),
+                                strengthGroupOf(sm, ehole, eb.data(), 4, strengthGroups, &sBounds),
+                                strengthGroupOf(sm, hole, bd, 4, strengthGroups, &sBounds));
+                }
+            }
+        }
+        std::printf("[内存自检] %d 副手牌：存的子簇 vs 同组质心重指派 不一致 %d（%.1f%%）\n",
+                    checked, mism, checked ? 100.0 * mism / checked : 0.0);
+    }
+
     // ---- 验收 1：簇的河牌势能均值排序 ----
     std::vector<int> byMean(clusters);
     for (int i = 0; i < clusters; ++i) byMean[i] = i;
@@ -6397,8 +6462,18 @@ int cmdBpAbstractEval(int argc, char** argv) {
                 const int kk = std::max(1, t.clusters());
                 const Metrics m = score(b, kk);
                 std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%%s\n", kk,
-                            "(E) 真实表文件（运行时查表）", m.w1, m.strengthDisp, m.used,
+                            "(E) 真实表文件（class→桶映射）", m.w1, m.strengthDisp, m.used,
                             m.maxShare * 100.0, miss ? "  [有未命中]" : "");
+                // (F) 运行时现算路径（权威口径：无映射表依赖）
+                std::vector<int> bf(ev.size(), 0);
+                for (size_t i = 0; i < ev.size(); ++i) {
+                    const int v = t.bucketOf(ev[i].hole, ev[i].board, 4);
+                    bf[i] = (v < 0) ? 0 : v;
+                }
+                const Metrics mf = score(bf, kk);
+                std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%\n", kk,
+                            "(F) 运行时现算（权威口径）", mf.w1, mf.strengthDisp, mf.used,
+                            mf.maxShare * 100.0);
             }
         }
         // (D) 分层：先按当前强度切 B1 组，组内再按势能 W1 聚类切 B2 个子桶
@@ -6447,6 +6522,132 @@ int cmdBpAbstractEval(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// R64 自检：把两个「一直没被验证的假设」钉死
+//
+// ① **花色不变性**：`postflopPercentile` 只依赖 bestHandScore（牌型与点数，不看花色）
+//    ⇒ 河牌轴与势能直方图都应在花色置换下不变。这是整个同构类压缩的前提。
+//    同时验证 `canonicalJointKey` 在置换下不变。
+// ② **表路径自洽性**：用表里**自带的**组质心与强度边界，把评估手牌重新指派一次，
+//    看是否与 `PotAwareTable::lookup()` 的结果一致。不一致 = 建表与查表之间有 bug。
+// ---------------------------------------------------------------------------
+int cmdBpAbstractSelfcheck(int argc, char** argv) {
+    const int nHands = argInt(argc, argv, "--hands", 3000);
+    const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+    const std::string tablePath = argStr(argc, argv, "--table", "");
+    texas::StrengthModel& sm = texas::StrengthModel::instance();
+    texas::Rng rng(seed);
+
+    // ---- ① 花色不变性 ----
+    int keyBad = 0, histBad = 0, pctBad = 0;
+    for (int i = 0; i < nHands; ++i) {
+        texas::Card cards[6];
+        int picked = 0;
+        while (picked < 6) {
+            const texas::Card c = static_cast<texas::Card>(rng() % 52);
+            bool dup = false;
+            for (int j = 0; j < picked; ++j) {
+                if (cards[j] == c) { dup = true; break; }
+            }
+            if (!dup) cards[picked++] = c;
+        }
+        // 随机花色置换
+        int perm[4] = {0, 1, 2, 3};
+        for (int j = 3; j > 0; --j) {
+            const int k = static_cast<int>(rng() % static_cast<uint64_t>(j + 1));
+            std::swap(perm[j], perm[k]);
+        }
+        auto pc = [&](texas::Card c) {
+            return static_cast<texas::Card>(texas::cardRank(c) * 4 + perm[texas::cardSuit(c)]);
+        };
+        const texas::Card hole[2] = {cards[0], cards[1]};
+        const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+        const texas::Card hole2[2] = {pc(cards[0]), pc(cards[1])};
+        const texas::Card bd2[4] = {pc(cards[2]), pc(cards[3]), pc(cards[4]), pc(cards[5])};
+        if (texas::canonicalJointKey(hole, bd, 4) != texas::canonicalJointKey(hole2, bd2, 4)) ++keyBad;
+        const auto h1 = texas::turnPotentialHist(sm, hole, bd);
+        const auto h2 = texas::turnPotentialHist(sm, hole2, bd2);
+        if (texas::wasserstein1(h1, h2) > 1e-9) ++histBad;
+        // 6 张牌 strength 分位（分组用的那个）也必须在花色置换下不变
+        if (std::fabs(sm.postflopPercentile(hole, bd, 4) - sm.postflopPercentile(hole2, bd2, 4)) > 1e-12) {
+            ++pctBad;
+        }
+    }
+    std::printf("=== R64 自检 ===\n");
+    std::printf("[① 花色不变性] %d 副手牌：canonicalJointKey 失配 %d；势能直方图失配 %d；"
+                "6 张 strength 分位失配 %d\n",
+                nHands, keyBad, histBad, pctBad);
+    std::printf("    %s\n", (keyBad == 0 && histBad == 0 && pctBad == 0)
+                                   ? "    ✔ 同构类前提成立"
+                                   : "    ✘ 同构类前提**不成立** ⇒ 同构类压缩不能用");
+
+    // ---- ② 表路径自洽性 ----
+    if (!tablePath.empty()) {
+        texas::PotAwareTable t;
+        if (!t.load(tablePath)) {
+            std::printf("[② 表路径] !! 读不到表 %s\n", tablePath.c_str());
+            return 1;
+        }
+        std::printf("[② 表路径] %s：%zu 类，scheme=%d，强度组=%d，边界 %zu 个\n",
+                    tablePath.c_str(), t.size(), t.scheme(), t.strengthGroups(),
+                    t.strengthBounds().size());
+        // 用表自带的组质心重新指派
+        const int B1 = t.strengthGroups();
+        const int B2 = (B1 > 0 && !t.groupCentroids().empty())
+                           ? static_cast<int>(t.groupCentroids().size()) / B1
+                           : 1;
+        std::vector<texas::CentroidSet> cs(static_cast<size_t>(std::max(1, B1)));
+        for (int g = 0; g < B1; ++g) {
+            std::vector<std::array<int, texas::kRiverAxisBins>> cs_;
+            for (int j = 0; j < B2; ++j) {
+                const size_t idx = static_cast<size_t>(g) * B2 + j;
+                if (idx < t.groupCentroids().size()) cs_.push_back(t.groupCentroids()[idx]);
+            }
+            cs[static_cast<size_t>(g)].build(cs_);
+        }
+        int mismatch = 0, miss = 0, checked = 0;
+        for (int i = 0; i < nHands; ++i) {
+            texas::Card cards[6];
+            int picked = 0;
+            while (picked < 6) {
+                const texas::Card c = static_cast<texas::Card>(rng() % 52);
+                bool dup = false;
+                for (int j = 0; j < picked; ++j) {
+                    if (cards[j] == c) { dup = true; break; }
+                }
+                if (!dup) cards[picked++] = c;
+            }
+            const texas::Card hole[2] = {cards[0], cards[1]};
+            const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+            const int actual = t.lookup(hole, bd, 4);
+            if (actual < 0) { ++miss; continue; }
+            const int g = texas::strengthGroupOf(sm, hole, bd, 4, B1, &t.strengthBounds());
+            const auto h = texas::turnPotentialHist(sm, hole, bd);
+            const int sub = cs[static_cast<size_t>(g)].nearest(h);
+            const int expect = g * B2 + (sub < 0 ? 0 : sub);
+            ++checked;
+            if (expect != actual) {
+                ++mismatch;
+                if (mismatch <= 5) {
+                    const int storedG = (B2 > 0) ? actual / B2 : -1;
+                    const int storedSub = (B2 > 0) ? actual % B2 : -1;
+                    const double pct = sm.postflopPercentile(hole, bd, 4);
+                    std::printf("    失配 %d: strength=%.6f 计算组=%d 存表组=%d 存表子簇=%d 计算子簇=%d"
+                                " (表桶号 %d vs 期望 %d)\n",
+                                mismatch, pct, g, storedG, storedSub, (sub < 0 ? -1 : sub),
+                                actual, expect);
+                }
+            }
+        }
+        std::printf("    查表未命中 %d；与「表自带质心重新指派」不一致 %d / %d\n",
+                    miss, mismatch, checked);
+        std::printf("    %s\n", (mismatch == 0 && miss == 0)
+                                   ? "    ✔ 建表与查表自洽"
+                                   : "    ✘ 建表与查表**不自洽** ⇒ 表里有 bug");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "help";
     if (cmd == "train") return cmdTrain(argc, argv);
@@ -6479,6 +6680,7 @@ int main(int argc, char** argv) {
     if (cmd == "bp-abstract-probe") return cmdBpAbstractProbe(argc, argv);
     if (cmd == "bp-abstract-build") return cmdBpAbstractBuild(argc, argv);
     if (cmd == "bp-abstract-eval") return cmdBpAbstractEval(argc, argv);
+    if (cmd == "bp-abstract-selfcheck") return cmdBpAbstractSelfcheck(argc, argv);
     usage();
     return 0;
 }

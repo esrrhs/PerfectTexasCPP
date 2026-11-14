@@ -157,7 +157,17 @@ public:
 
     // 查桶；不在表内返回 -1。
     // scheme = layered 时：桶号 = 强度组 g × 子桶数 + 组内势能簇（g 由手牌本身算出）。
+    //
+    // ⚠️ 已知问题（2026-11-14 22:xx）：这条「class → 桶」的映射**存在同构类不变性问题**
+    // —— 同 key 的类代表手牌与类成员手牌的最优五张分数相同、强度组也相同，
+    // 但势能直方图不同（实测 W1 0.87~2.52），说明规范化把**不等价的手牌并进了同一类**
+    // （根因未完全定位）。受影响比例约 1/3。
+    // ⇒ **权威路径是 `bucketOf()`（运行时现算）**，它与离线评估完全同口径。
     int lookup(const Card* hole, const Card* board, int boardCount) const;
+
+    // 运行时现算桶号：直方图 + 组内最近质心。与离线评估完全同口径，无映射表依赖。
+    // 代价：每决策 46 次河牌投影（约 10 μs）+ 一次最近邻查询。
+    int bucketOf(const Card* hole, const Card* board, int boardCount) const;
 
     // 强度组（由 strength 分位直接算出，确定性函数）：floor(pct × B1)。
     int strengthGroup(const Card* hole, const Card* board, int boardCount) const;
