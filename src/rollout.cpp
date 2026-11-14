@@ -733,6 +733,46 @@ std::pair<int, float> sampleAction(const float* logits, const std::vector<Action
     return sampleFromProbs(probs, acts, rng);
 }
 
+void policyProbs(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, float temp,
+                 float rangeEq, float* slotProbs) {
+    for (int i = 0; i < kNumActions; ++i) slotProbs[i] = 0.0f;
+    LegalMove lm[kNumActions];
+    const int n = legalMoves(s, lm);
+    if (n <= 0) return;
+    const nn::Actor* actors[2] = {sb, bb};
+    const int seat = s.toAct;
+    torch::NoGradGuard ng;
+
+    const float eq = float(perfectEquity(s, seat, 24));
+    Obs obs;
+    encodeObservation(s, obs, eq);
+
+    std::vector<Transition> tmp(1);
+    Transition& t = tmp[0];
+    t.node = obs.node;
+    t.seq = obs.seq;
+    t.extra = obs.extra;
+    t.rangeEq = rangeEq;
+    t.actions.resize(static_cast<size_t>(n));
+    for (int k = 0; k < n; ++k) {
+        ActionOption& a = t.actions[static_cast<size_t>(k)];
+        a.slot = lm[k].slot;
+        a.mv = lm[k].mv;
+        a.hi = lm[k].toHi;
+        encodeActionFeature(s, lm[k], a.feat);
+    }
+
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor logits = (*actors[seat])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
+                                                    rangeEqT);
+    float probs[kNumActions];
+    maskedSoftmaxTemp(logits.data_ptr<float>(), kNumActions, temp, probs);
+    for (int k = 0; k < n; ++k) {
+        slotProbs[t.actions[static_cast<size_t>(k)].slot] += probs[k];
+    }
+}
+
 Move policyMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, Rng& rng,
                 float temp, float rangeEq) {
     LegalMove lm[kNumActions];

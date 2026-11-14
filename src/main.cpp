@@ -1319,6 +1319,8 @@ int cmdEval(int argc, char** argv) {
     team.rangeSearchMinPot = argInt(argc, argv, "--range-search-min-pot", 0);
     team.rangeSearchDefenseOnly = hasFlag(argc, argv, "--range-search-defense-only");
     team.riverCfrIters = argInt(argc, argv, "--river-cfr", 0);
+    team.cfrBlend = argInt(argc, argv, "--cfr-blend", 0);        // R64 M5-c
+    team.cfrBlendK = argDouble(argc, argv, "--cfr-blend-k", 100.0);
     team.riverCfrMinPot = argInt(argc, argv, "--river-cfr-min-pot", 0);
     team.riverCfrMaxRaises = argInt(argc, argv, "--river-cfr-raises", 1);
     if (hasFlag(argc, argv, "--river-cfr-no-allin")) team.riverCfrAllin = false;
@@ -1461,6 +1463,8 @@ int cmdMatch(int argc, char** argv) {
     team.rangeSearchMinPot = argInt(argc, argv, "--range-search-min-pot", 0);
     team.rangeSearchDefenseOnly = hasFlag(argc, argv, "--range-search-defense-only");
     team.riverCfrIters = argInt(argc, argv, "--river-cfr", 0);
+    team.cfrBlend = argInt(argc, argv, "--cfr-blend", 0);        // R64 M5-c
+    team.cfrBlendK = argDouble(argc, argv, "--cfr-blend-k", 100.0);
     team.riverCfrMinPot = argInt(argc, argv, "--river-cfr-min-pot", 0);
     team.riverCfrMaxRaises = argInt(argc, argv, "--river-cfr-raises", 1);
     if (hasFlag(argc, argv, "--river-cfr-no-allin")) team.riverCfrAllin = false;
@@ -4889,6 +4893,8 @@ int cmdSlumbot(int argc, char** argv) {
     cfg.turnCfrIters = argInt(argc, argv, "--turn-cfr", 0);
     cfg.turnCfrMinPot = argInt(argc, argv, "--turn-cfr-min-pot", 0);
     cfg.riverCfrIters = argInt(argc, argv, "--river-cfr", 0);
+    cfg.cfrBlend = argInt(argc, argv, "--cfr-blend", 0);        // R64 M5-c
+    cfg.cfrBlendK = argDouble(argc, argv, "--cfr-blend-k", 100.0);
     cfg.riverCfrMinPot = argInt(argc, argv, "--river-cfr-min-pot", 0);
     cfg.riverCfrMaxRaises = argInt(argc, argv, "--river-cfr-raises", 1);
     if (hasFlag(argc, argv, "--river-cfr-no-allin")) cfg.riverCfrAllin = false;
@@ -5260,13 +5266,15 @@ int cmdBlueprintBr(int argc, char** argv) {
         }
     }
     cfg.byStreet = hasFlag(argc, argv, "--by-street");
+    cfg.argmax = hasFlag(argc, argv, "--argmax");  // R64 M5-c：argmax 抽取
     cfg.bothSeats = !hasFlag(argc, argv, "--one-seat");
     cfg.selfPlayCheck = hasFlag(argc, argv, "--self-play-check");
     cfg.maxNodesPerSample = argU64(argc, argv, "--max-nodes", 0);
-    std::printf("blueprint-br: %s | %u infosets | %d 抽样 | B=%d R=%d recall=%d slim=%d seed=%llu | %s%s\n",
+    std::printf("blueprint-br: %s | %u infosets | %d 抽样 | B=%d R=%d recall=%d slim=%d seed=%llu | %s%s%s\n",
                 binPath.c_str(), tab.size(), samples, buckets, raiseCap, recall, slim,
                 static_cast<unsigned long long>(seed),
-                cfg.bothSeats ? "双座位" : "单座位", cfg.byStreet ? " +按街分解" : "");
+                cfg.bothSeats ? "双座位" : "单座位", cfg.byStreet ? " +按街分解" : "",
+                cfg.argmax ? " +argmax抽取" : "");
     if (haveMeta && tab.size()) {
         std::printf("  训练访问密度 = %.0f 次/角（%llu iters / %u infosets）\n",
                     static_cast<double>(m.iters) / static_cast<double>(tab.size()),
@@ -6990,7 +6998,118 @@ int cmdRangeBcCompare(int argc, char*** argv);
 // 对照两条路径：BC 模型 vs 粗强度桶。
 // ---------------------------------------------------------------------------
 int cmdRangeBcScore(int argc, char** argv);
+// ---------------------------------------------------------------------------
+// R64 M5-c 探针：验证「蓝图先验 + 访问数混合 + 按分布采样」这条链在真实河牌局面上跑得通。
+//
+// 验证四件事：
+//   1. 求解器能出根策略（root 非空、prob 归一）；
+//   2. actor 的槽分布能取到、且只在合法槽上有值；
+//   3. 混合后的权重是**凸组合**（(1−w)·蓝图 + w·重解，逐槽 ∈ [0,1]、总和 ≈ 1）；
+//   4. 采样出的动作与「纯求解器 argmax」**不同**的频率（说明混合确实在起作用，
+//      而不是退化成硬切换）。
+// ---------------------------------------------------------------------------
+int cmdCfrBlendProbe(int argc, char** argv);
 int main(int argc, char** argv) {
+    if (std::strcmp(argv[1], "cfr-blend-probe") == 0) {
+        const std::string model = argStr(argc, argv, "--model", "/Users/mingming/models/stn2");
+        const int trials = argInt(argc, argv, "--trials", 40);
+        const int iters = argInt(argc, argv, "--iters", 100);
+        const double K = argDouble(argc, argv, "--k", 100.0);
+        texas::nn::ModelConfig mc;
+        texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
+        if (!actor->loadFrom(model + "/actor0.pt")) {
+            std::printf("!! 读不到模型: %s/actor0.pt\n", model.c_str());
+            return 1;
+        }
+        texas::Rng rng(20261114ULL);
+        const double w = iters / (iters + K);
+        int solved = 0, valid = 0, convFail = 0, differ = 0, actorEmpty = 0;
+        double maxSum = 0.0, minSlot = 1.0;
+        for (int t = 0; t < trials; ++t) {
+            texas::HUState st;
+            bool used[texas::kNumCards] = {false};
+            int picked = 0;
+            while (picked < 5) {
+                const int card = static_cast<int>(rng() % 52);
+                if (used[card]) continue;
+                used[card] = true;
+                st.board[picked++] = static_cast<uint8_t>(card);
+            }
+            st.boardN = 5;
+            for (int p = 0; p < 2; ++p) {
+                for (int j = 0; j < 2; ++j) {
+                    int card = static_cast<int>(rng() % 52);
+                    while (used[card]) card = static_cast<int>(rng() % 52);
+                    used[card] = true;
+                    st.hole[p][j] = static_cast<uint8_t>(card);
+                }
+            }
+            st.street = texas::ST_RIVER;
+            st.toAct = 0;
+            st.contrib[0] = 500;
+            st.contrib[1] = 500;
+            st.total[0] = 500;
+            st.total[1] = 500;
+
+            texas::RiverCfrConfig rc;
+            rc.iters = iters;
+            const auto rr = texas::riverCfrSolve(st, 0, {}, {}, rc);
+            if (!rr.valid || rr.root.empty()) { ++convFail; continue; }
+            ++solved;
+            double psum = 0.0;
+            for (const auto& ra : rr.root) psum += ra.prob;
+            if (psum < 0.5 || psum > 1.5) ++convFail;
+
+            float bp[texas::kNumActions] = {};
+            texas::policyProbs(&actor, &actor, st, 0.5f, 0.5f, bp);
+            double bsum = 0.0;
+            for (int k = 0; k < texas::kNumActions; ++k) bsum += bp[k];
+            if (bsum <= 1e-6f) { ++actorEmpty; continue; }
+            ++valid;
+
+            // 混合权重（逐合法动作）
+            texas::LegalMove lm[texas::kNumActions];
+            const int n = texas::legalMoves(st, lm);
+            double wgt[texas::kNumActions];
+            double tot = 0.0;
+            for (int k = 0; k < n; ++k) {
+                double sol = 0.0;
+                for (const auto& ra : rr.root) {
+                    if (texas::slotOfMove(st, ra.mv) == lm[k].slot) sol += ra.prob;
+                }
+                wgt[k] = (1.0 - w) * double(bp[lm[k].slot]) + w * sol;
+                tot += wgt[k];
+                if (wgt[k] < minSlot) minSlot = wgt[k];
+            }
+            maxSum = std::max(maxSum, tot);
+
+            // 纯求解器的 argmax vs 混合采样
+            int bestSlotPure = -1;
+            double bv = -1.0;
+            for (const auto& ra : rr.root) {
+                const int sl = texas::slotOfMove(st, ra.mv);
+                if (ra.prob > bv) { bv = ra.prob; bestSlotPure = sl; }
+            }
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const double u = u01(rng) * tot;
+            double acc = 0.0;
+            int sampledSlot = -1;
+            for (int k = 0; k < n; ++k) {
+                acc += wgt[k];
+                if (u < acc) { sampledSlot = lm[k].slot; break; }
+            }
+            if (sampledSlot >= 0 && sampledSlot != bestSlotPure) ++differ;
+        }
+        std::printf("=== R64 CFR 混合探针（%d 次合成河牌，iters=%d，K=%.0f ⇒ w=%.3f）===\n",
+                    trials, iters, K, w);
+        std::printf("  求解器出解 %d / 失败 %d | actor 槽分布可用 %d / 空 %d\n", solved, convFail,
+                    valid, actorEmpty);
+        std::printf("  混合权重总和最大 %.4f（应 ≈1）| 最小逐动作权重 %.4f（应 ≥0 ⇒ 是凸组合）\n",
+                    maxSum, minSlot);
+        std::printf("  混合采样与「纯求解器 argmax」不同的次数: %d / %d\n", differ, valid);
+        std::printf("\n判读：混合权重是凸组合且采样会偏离纯 argmax ⇒ 混合确实在起作用（不是退化成硬切换）。\n");
+        return 0;
+    }
     if (std::strcmp(argv[1], "range-bc-score") == 0) {
         const std::string bcDir = argStr(argc, argv, "--bc", "/Users/mingming/models/slumbot_bc");
         const std::vector<std::string> csvs = argValues(argc, argv, "--csv");

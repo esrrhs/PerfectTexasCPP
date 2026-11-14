@@ -65,6 +65,9 @@ struct EvalTeam {
     bool robustMean = false;
     // 河牌搜索的最小底池（筹码，0 = 全部）。
     int rangeSearchMinPot = 0;
+    // R64 M5-c：蓝图先验 + 访问数混合 + argmax 抽取（robopoker 式）
+    int cfrBlend = 0;
+    double cfrBlendK = 100.0;
     // 只在要跟注的河牌决策上用搜索（面对下注的防守）。
     bool rangeSearchDefenseOnly = false;
     // 河牌 CFR+ 子博弈求解器（README #105）：>0 = 河牌决策改用范围均衡动作。

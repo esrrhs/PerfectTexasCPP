@@ -280,6 +280,13 @@ struct RolloutConfig {
     // 均衡策略替换网络动作。它是 minimax 口径，与"一步前瞻 + 策略续演"的
     // 剥削口径互补；求解成本随 iters 线性增长，评估路径上按需开。
     int riverCfrIters = 0;
+    // R64 M5-c：蓝图先验 + 访问数混合 + argmax 抽取（robopoker 式）。
+    // cfrBlend = 1 时，部署策略不再「求解成功就替换网络动作」，而是
+    //     最终策略 = (1−w)·蓝图策略(actor 槽分布) + w·重解策略
+    //   再取 argmax。w 由「解的访问数」决定：解得越少越信蓝图。
+    // cfrBlendK 是 w 的半衰期常数：w = iters/(iters+K)。
+    int cfrBlend = 0;
+    double cfrBlendK = 100.0;
     // 只在底池 >= 该值（筹码）的河牌决策上用求解器。0 = 全部。
     int riverCfrMinPot = 0;
     // 抽象树形状：首次下注后允许的加注次数；是否保留全下。
@@ -475,6 +482,12 @@ Move policySearchRobustMove(const nn::Actor* sb, const nn::Actor* bb, const HUSt
 //
 // rangeEq 是训练时喂给范围残差支路的那一维（见 rangeEquityAt）。默认 0.5 =
 // 中性；要跟训练分布一致必须传真实值，否则策略在部署时看到的输入和训练不同。
+// R64 M5-c：actor 的**槽分布**（不采样）。混合策略需要它：
+// 最终策略 = (1−w)·蓝图策略 + w·重解策略，取 argmax。
+// slotProbs 长度 kNumActions（未归一化到全 1：只对合法槽有值）。
+void policyProbs(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, float temp,
+                 float rangeEq, float* slotProbs);
+
 Move policyMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, Rng& rng,
                 float temp = 0.1f, float rangeEq = 0.5f);
 

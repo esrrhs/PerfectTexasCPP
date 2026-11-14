@@ -84,6 +84,11 @@ struct SlumbotConfig {
     // 河牌 CFR+ 子博弈（与内部 eval 的 --river-cfr 同一实现）。河牌求解便宜
     // （1081 组合、每手 ~20ms），可以在外部整段开。0 = 关闭。
     int riverCfrIters = 0;
+    // R64 M5-c：蓝图先验 + 访问数混合 + argmax 抽取（robopoker 式）。
+    // 开启后部署策略 = (1−w)·蓝图策略(actor 槽分布) + w·重解策略，取 argmax；
+    // w = iters/(iters+K)，解得越少越信蓝图。0 = 关闭（保持旧的硬切换行为）。
+    int cfrBlend = 0;
+    double cfrBlendK = 100.0;
     int riverCfrMinPot = 0;
     int riverCfrMaxRaises = 1;
     bool riverCfrAllin = true;

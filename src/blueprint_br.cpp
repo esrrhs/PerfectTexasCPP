@@ -21,6 +21,30 @@ struct Combo {
     int c1 = 0;
 };
 
+// argmax 抽取：把平均策略换成「argmax 动作的一热分布」。
+static void extractStrategy(const RegretTable* tab, int64_t idx, const bool* legal,
+                            bool argmax, float* out) {
+    if (idx >= 0) {
+        tab->averageStrategy(static_cast<uint32_t>(idx), legal, out);
+        if (argmax) {
+            int best = -1;
+            float bv = -1.0f;
+            for (int a = 0; a < kAbstractStride; ++a) {
+                if (!legal[a]) continue;
+                if (out[a] > bv) { bv = out[a]; best = a; }
+            }
+            for (int a = 0; a < kAbstractStride; ++a) out[a] = 0.0f;
+            if (best >= 0) out[best] = 1.0f;
+        }
+        return;
+    }
+    int cnt = 0;
+    for (int a = 0; a < kAbstractStride; ++a) {
+        if (legal[a]) ++cnt;
+    }
+    for (int a = 0; a < kAbstractStride; ++a) out[a] = (legal[a] && cnt > 0) ? 1.0f / cnt : 0.0f;
+}
+
 struct BrCtx {
     const RegretTable* tab = nullptr;
     int buckets = kDefaultBuckets;
@@ -31,6 +55,7 @@ struct BrCtx {
     int brBucket[4] = {0, 0, 0, 0};  // 自洽性检查用：BR 固定底牌在四条街的桶
     const PotAwareTable* paTable = nullptr;  // R64：potentially-aware 牌力桶
     int paStreet = -1;
+    bool argmax = false;  // R64 M5-c：argmax 抽取
     bool policyMode = false;
     Rng* rng = nullptr;
     std::vector<Combo> combos;
@@ -217,7 +242,7 @@ Val brWalk(const HUState& s, const Reach& gr, const uint8_t* seq, int seqLen, ui
                                          s.toAct, c.recall ? hist : 0, c.slim);
         const int64_t idx = c.tab->find(key);
         if (idx >= 0) {
-            c.tab->averageStrategy(static_cast<uint32_t>(idx), legal, brSig);
+            extractStrategy(c.tab, idx, legal, c.argmax, brSig);
         } else {
             int cnt = 0;
             for (int a = 0; a < kAbstractStride; ++a) if (legal[a]) ++cnt;
@@ -235,7 +260,7 @@ Val brWalk(const HUState& s, const Reach& gr, const uint8_t* seq, int seqLen, ui
                                              c.recall ? hist : 0, c.slim);
             const int64_t idx = c.tab->find(key);
             if (idx >= 0) {
-                c.tab->averageStrategy(static_cast<uint32_t>(idx), legal, sig[b]);
+                extractStrategy(c.tab, idx, legal, c.argmax, sig[b]);
             } else {
                 int cnt = 0;
                 for (int a = 0; a < kAbstractStride; ++a) if (legal[a]) ++cnt;
@@ -306,6 +331,7 @@ BrResult runBlueprintBR(const RegretTable& tab, const BrConfig& cfg) {
     c.slim = cfg.slim;
     c.paTable = cfg.paTable;
     c.paStreet = cfg.paStreet;
+    c.argmax = cfg.argmax;
     buildCombos(c);
 
     double sum0 = 0.0, sq0 = 0.0, sum1 = 0.0, sq1 = 0.0;

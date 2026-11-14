@@ -54,6 +54,8 @@ void applyTeam(RolloutConfig& cfg, const EvalTeam& team) {
     cfg.rangeSearchMinPot = team.rangeSearchMinPot;
     cfg.rangeSearchDefenseOnly = team.rangeSearchDefenseOnly;
     cfg.riverCfrIters = team.riverCfrIters;
+    cfg.cfrBlend = team.cfrBlend;          // R64 M5-c
+    cfg.cfrBlendK = team.cfrBlendK;
     cfg.riverCfrMinPot = team.riverCfrMinPot;
     cfg.riverCfrMaxRaises = team.riverCfrMaxRaises;
     cfg.riverCfrAllin = team.riverCfrAllin;

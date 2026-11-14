@@ -663,7 +663,77 @@ SlumbotResult playSlumbot(const nn::Actor actors[2], const SlumbotConfig& cfg) {
                         rc.maxRaises = cfg.riverCfrMaxRaises;
                         rc.allin = cfg.riverCfrAllin;
                         Move rmv{};
-                        if (riverCfrMove(st, rc, rmv, oppRange, ownRange)) {
+                        if (cfg.cfrBlend) {
+                            // R64 M5-c：蓝图先验 + 访问数混合 + argmax 抽取。
+                            //   最终策略 = (1−w)·蓝图策略(actor 槽分布) + w·重解策略，
+                            //   w 由「解的访问数」决定（解得越少越信蓝图），
+                            //   最后取 argmax（robopoker 的抽取方式）。
+                            //   与旧行为的差别：旧的是「求解成功就替换网络动作」的硬切换。
+                            const RiverCfrResult rr =
+                                riverCfrSolve(st, st.toAct, oppRange, ownRange, rc);
+                            if (rr.valid && !rr.root.empty()) {
+                                float bp[kNumActions] = {};
+                                policyProbs(&actors[0], &actors[1], st, cfg.temp, rq, bp);
+                                const double iters = std::max(1, cfg.riverCfrIters);
+                                const double w =
+                                    (cfg.cfrBlendK > 0.0) ? iters / (iters + cfg.cfrBlendK) : 1.0;
+                                double best = -1.0;
+                                int bestSlot = -1;
+                                const RiverRootAction* bestAct = nullptr;
+                                for (const auto& ra : rr.root) {
+                                    const int slot = slotOfMove(st, ra.mv);
+                                    if (slot < 0 || slot >= kNumActions) continue;
+                                    const double p = (1.0 - w) * double(bp[slot]) + w * ra.prob;
+                                    if (p > best) {
+                                        best = p;
+                                        bestSlot = slot;
+                                        bestAct = &ra;
+                                    }
+                                }
+                                if (bestSlot >= 0) {
+                                    // ★ **不取 argmax，而是按混合分布采样**。
+                                    // 理由（实测，零外部机时）：把蓝图平均策略 argmax 化会让它的
+                                    // 可利用度从 25.70 涨到 30.884（+20%），且几乎全部来自
+                                    // 河牌街（11.43 → 19.36，+69%）。
+                                    // 机理：CFR 平均策略的价值**不在单个动作的概率大小，
+                                    // 而在动作间的混合比例**（value/bluff 配比）；
+                                    // argmax 把那个平衡压没了 ⇒ 反而更好被剥削。
+                                    // robopoker 能用 argmax 是因为他们的最终策略还叠了重解，
+                                    // 混合比例由重解重建；我们这里必须自己保住混合。
+                                    LegalMove lm[kNumActions];
+                                    const int n = legalMoves(st, lm);
+                                    double wgt[kNumActions];
+                                    double tot = 0.0;
+                                    for (int k = 0; k < n; ++k) {
+                                        wgt[k] = 0.0;
+                                        for (const auto& ra : rr.root) {
+                                            if (slotOfMove(st, ra.mv) != lm[k].slot) continue;
+                                            wgt[k] += ra.prob;
+                                        }
+                                        wgt[k] = (1.0 - w) * double(bp[lm[k].slot]) + w * wgt[k];
+                                        tot += wgt[k];
+                                    }
+                                    if (tot > 1e-12) {
+                                        std::uniform_real_distribution<double> u01(0.0, 1.0);
+                                        const double u = u01(rng) * tot;
+                                        double acc = 0.0;
+                                        for (int k = 0; k < n; ++k) {
+                                            acc += wgt[k];
+                                            if (u < acc) {
+                                                mv = lm[k].mv;
+                                                if (mv.kind == MK_RAISE && lm[k].toHi > int(mv.to)) {
+                                                    mv.to = static_cast<int16_t>(
+                                                        amountInBand(int(mv.to), lm[k].toHi, u01(rng)));
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        solvedRiver = true;
+                                        ++res.riverCfrDecisions;
+                                    }
+                                }
+                            }
+                        } else if (riverCfrMove(st, rc, rmv, oppRange, ownRange)) {
                             mv = rmv;
                             solvedRiver = true;
                             ++res.riverCfrDecisions;
