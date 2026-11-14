@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -5685,7 +5686,7 @@ int cmdBpAbstractProbe(int argc, char** argv) {
     texas::Rng rng(seed);
 
     struct Sample {
-        std::array<int, texas::kRiverAxisBins> hist;
+        texas::SparseHist hist;
         double strength = 0.0;  // 当前 6 张 strength 分位（现状抽象用的特征）
         double potential = 0.0; // 河牌势能均值（一阶矩）
     };
@@ -5764,49 +5765,15 @@ int cmdBpAbstractProbe(int argc, char** argv) {
     const double wA = withinW1(vs);
     const double wB = withinW1(vp);
 
-    // (C) W1 空间 k-means（v1 质心取成员直方图的逐元素均值，近似 Fréchet 中心）
-    std::vector<std::array<int, texas::kRiverAxisBins>> cent(static_cast<size_t>(bins));
+    // (C) W1 空间 k-means（robopoker 式：分布形状）
+    std::vector<std::array<int, texas::kRiverAxisBins>> cent;
+    std::vector<int> assign;
     {
-        // k-means++ 初始化：用势能均值作一维代理做最远点采样
-        std::vector<int> pick;
-        pick.push_back(static_cast<int>(rng() % nHands));
-        while (static_cast<int>(pick.size()) < bins) {
-            double best = -1.0; int bestI = 0;
-            for (int i = 0; i < nHands; ++i) {
-                double dmin = 1e18;
-                for (int p : pick) dmin = std::min(dmin, texas::wasserstein1(samples[i].hist, samples[p].hist));
-                if (dmin > best) { best = dmin; bestI = i; }
-            }
-            pick.push_back(bestI);
-        }
-        for (int k = 0; k < bins; ++k) cent[static_cast<size_t>(k)] = samples[pick[k]].hist;
-    }
-    std::vector<int> assign(static_cast<size_t>(nHands), 0);
-    for (int it = 0; it < kmeansIters; ++it) {
-        for (int i = 0; i < nHands; ++i) {
-            double best = 1e18; int bi = 0;
-            for (int k = 0; k < bins; ++k) {
-                const double d = texas::wasserstein1(samples[i].hist, cent[static_cast<size_t>(k)]);
-                if (d < best) { best = d; bi = k; }
-            }
-            assign[static_cast<size_t>(i)] = bi;
-        }
-        std::vector<std::array<double, texas::kRiverAxisBins>> acc(static_cast<size_t>(bins));        std::vector<long long> cnt(static_cast<size_t>(bins), 0);
-        for (auto& a : acc) a.fill(0.0);
-        for (int i = 0; i < nHands; ++i) {
-            auto& a = acc[static_cast<size_t>(assign[static_cast<size_t>(i)])];
-            for (int b = 0; b < texas::kRiverAxisBins; ++b) a[static_cast<size_t>(b)] += samples[i].hist[static_cast<size_t>(b)];
-            ++cnt[static_cast<size_t>(assign[static_cast<size_t>(i)])];
-        }
-        for (int k = 0; k < bins; ++k) {
-            if (cnt[static_cast<size_t>(k)] == 0) continue;
-            auto& c = cent[static_cast<size_t>(k)];
-            for (int b = 0; b < texas::kRiverAxisBins; ++b) {
-                c[static_cast<size_t>(b)] =
-                    static_cast<int>(acc[static_cast<size_t>(k)][static_cast<size_t>(b)] /
-                                     static_cast<double>(cnt[static_cast<size_t>(k)]) + 0.5);
-            }
-        }
+        std::vector<texas::SparseHist> pts;
+        pts.reserve(samples.size());
+        for (const auto& s : samples) pts.push_back(s.hist);
+        texas::w1KMeans(pts, bins, kmeansIters, seed, cent);
+        assign = texas::assignToCentroids(pts, cent);
     }
     double wCsum = 0.0; long long wCcnt = 0;
     {
@@ -5855,6 +5822,631 @@ int cmdBpAbstractProbe(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// R64 路线 C：potentially-aware 势能桶表构建（转牌层）
+//
+// 流程：
+//   1. 枚举所有**花色不等价**的 4 张板面代表（canonical board forms）。
+//   2. 对每个代表 + 每个手牌 → 规范化 joint key（花色置换下的等价类）→ 去重。
+//      （这样只枚举同构类，而不是 3.05 亿个具体手牌。）
+//   3. 每个类算一张「河牌势能直方图」（46 张未见牌逐张投影到 101 档河牌轴）。
+//   4. 在 W1 空间做 k-means → 簇 = 势能桶；把全部类指派到最近质心。
+//   5. 存表 + 验收：桶的河牌均值单调性、覆盖率、以及「同桶内平均 W1」
+//      与现状抽象（当前强度分位分桶）的对比。
+// ---------------------------------------------------------------------------
+int cmdBpAbstractBuild(int argc, char** argv) {
+    const int clusters = argInt(argc, argv, "--clusters", 256);
+    const int samplePts = argInt(argc, argv, "--sample", 40000);
+    const int kmeansIters = argInt(argc, argv, "--iters", 32);
+    const int verifyHands = argInt(argc, argv, "--verify-hands", 4000);
+    const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+    const std::string outPath = argStr(argc, argv, "--out", "/Users/mingming/models/bpabs/turn_v1.bin");
+    const int maxClasses = argInt(argc, argv, "--max-classes", 0);  // 0 = 不限
+    const std::string schemeName = argStr(argc, argv, "--scheme", "pure");
+    const int strengthGroups = argInt(argc, argv, "--strength-groups", 16);
+    const int scheme = (schemeName == "layered") ? 1 : 0;
+    if (clusters < 2 || clusters > 4096) {
+        std::printf("!! --clusters 必须在 [2,4096]\n");
+        return 1;
+    }
+
+    texas::StrengthModel& sm = texas::StrengthModel::instance();
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&]() {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::steady_clock::now() - t0).count();
+    };
+
+    // ---- 1) 规范板面代表 ----
+    std::printf("[1/5] 枚举花色不等价的 4 张板面代表…\n");
+    const std::vector<std::array<texas::Card, 4>> boards = texas::canonicalBoardForms();
+    std::printf("      板面代表 %zu 个（用时 %llds）\n", boards.size(),
+                static_cast<long long>(elapsed()));
+    std::fflush(stdout);
+
+    // ---- 2) 枚举同构类 ----
+    // 注意：hole 必须是 uint16_t —— 手牌编码是 h0*52+h1（最大 2703），
+    // 用 uint8_t 会溢出，代表手牌变乱码 ⇒ 存下来的桶号与真实手牌对不上。
+    struct Entry { uint64_t key; uint32_t board; uint16_t hole; };
+    std::vector<Entry> entries;
+    entries.reserve(boards.size() * 1400);
+    std::printf("[2/5] 枚举同构类（代表板面 × 全部手牌）…\n");
+    for (size_t bi = 0; bi < boards.size(); ++bi) {
+        const auto& b = boards[bi];
+        for (int h0 = 0; h0 < 52; ++h0) {
+            if (h0 == static_cast<int>(b[0]) || h0 == static_cast<int>(b[1]) ||
+                h0 == static_cast<int>(b[2]) || h0 == static_cast<int>(b[3])) continue;
+            for (int h1 = h0 + 1; h1 < 52; ++h1) {
+                if (h1 == static_cast<int>(b[0]) || h1 == static_cast<int>(b[1]) ||
+                    h1 == static_cast<int>(b[2]) || h1 == static_cast<int>(b[3])) continue;
+                const texas::Card hole[2] = {static_cast<texas::Card>(h0), static_cast<texas::Card>(h1)};
+                const uint64_t k = texas::canonicalJointKey(hole, b.data(), 4);
+                entries.push_back({k, static_cast<uint32_t>(bi), static_cast<uint16_t>(h0 * 52 + h1)});
+            }
+        }
+        if ((bi + 1) % 2000 == 0) {
+            std::printf("      %zu/%zu 板面，累计 %zu 条（%llds）\n", bi + 1, boards.size(),
+                        entries.size(), static_cast<long long>(elapsed()));
+            std::fflush(stdout);
+        }
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) { return a.key < b.key; });
+    entries.erase(std::unique(entries.begin(), entries.end(),
+                              [](const Entry& a, const Entry& b) { return a.key == b.key; }),
+                  entries.end());
+    const size_t nClasses = entries.size();
+    std::printf("      同构类 %zu 个（用时 %llds）\n", nClasses, static_cast<long long>(elapsed()));
+    std::fflush(stdout);
+    if (maxClasses > 0 && nClasses > static_cast<size_t>(maxClasses)) {
+        std::printf("      !! --max-classes %d 生效：只处理前 %d 类（覆盖率会低，验收 3 仅供参考）\n",
+                    maxClasses, maxClasses);
+        entries.resize(static_cast<size_t>(maxClasses));
+    }
+    const size_t nUse = entries.size();
+
+    // ---- 3) 采样直方图（只保留 k-means 训练集，避免把 1,800 万个直方图全塞进内存）----
+    std::printf("[3/5] 采样计算势能直方图（k-means 训练集 %d 点）…\n", samplePts);
+    std::vector<texas::SparseHist> trainPts;
+    std::vector<double> trainStrength;
+    std::vector<double> sBounds;
+    {
+        // 训练集按**具体手牌**随机采样（不是按类均匀采样）：
+        //   CFR 遇到手牌的频率 ∝ 手牌频率，而「类均匀」会按类数重新加权
+        //   （同一个类可能对应多张具体手牌），两者分布不同 ⇒ 质心不同 ⇒ 指派质量不同
+        //   （实测同桶 W1：按手牌采样 0.479 vs 按类采样 1.57）。
+        //   势能直方图本身花色不变，所以按手牌采样与按类采样得到的是同一批直方图值。
+        texas::Rng rng(seed ^ 0xD1B54A32D192ED03ULL);
+        const int nTrain = std::min(samplePts, 200000);
+        trainStrength.clear();
+        trainStrength.reserve(static_cast<size_t>(nTrain));
+        for (int t = 0; t < nTrain; ++t) {
+            texas::Card cards[6];
+            int picked = 0;
+            while (picked < 6) {
+                const texas::Card c = static_cast<texas::Card>(rng() % 52);
+                bool dup = false;
+                for (int j = 0; j < picked; ++j) {
+                    if (cards[j] == c) { dup = true; break; }
+                }
+                if (!dup) cards[picked++] = c;
+            }
+            const texas::Card hole[2] = {cards[0], cards[1]};
+            const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+            trainPts.push_back(texas::turnPotentialHist(sm, hole, bd));
+            trainStrength.push_back(sm.postflopPercentile(hole, bd, 4));
+        }
+        // 等质量强度边界（从训练样本的分位取），存进表供运行时复用
+        if (scheme == 1 && strengthGroups > 1) {
+            std::vector<double> sorted = trainStrength;
+            std::sort(sorted.begin(), sorted.end());
+            sBounds.clear();
+            for (int g = 1; g < strengthGroups; ++g) {
+                sBounds.push_back(sorted[static_cast<size_t>(
+                    static_cast<long long>(g) * sorted.size() / strengthGroups)]);
+            }
+        }
+    }
+    std::printf("      采样完成（用时 %llds）\n", static_cast<long long>(elapsed()));
+    std::fflush(stdout);
+
+    // ---- 4) W1 空间 k-means ----
+    // scheme=layered：先按强度分组，组内各自聚类 → 同时保住「当前强度」与「后续潜力」
+    std::vector<texas::CentroidSet> groupCs;
+    std::vector<std::array<int, texas::kRiverAxisBins>> cent;
+    const int subClusters = std::max(1, clusters / std::max(1, strengthGroups));
+    if (scheme == 1) {
+        std::printf("[4/5] 分层 W1 k-means：%d 个强度组 × %d 子簇 × %d 轮…\n",
+                    strengthGroups, subClusters, kmeansIters);
+        groupCs.resize(static_cast<size_t>(strengthGroups));
+        for (int g = 0; g < strengthGroups; ++g) {
+            std::vector<texas::SparseHist> pts;
+            for (size_t i = 0; i < trainPts.size(); ++i) {
+                const double sv = trainStrength[i];
+                const int gg = static_cast<int>(
+                    std::upper_bound(sBounds.begin(), sBounds.end(), sv) - sBounds.begin());
+                if (gg == g) pts.push_back(trainPts[i]);
+            }
+            if (pts.empty()) continue;
+            std::vector<std::array<int, texas::kRiverAxisBins>> c;
+            texas::w1KMeans(pts, subClusters, kmeansIters, seed + static_cast<uint64_t>(g) * 7919ULL, c);
+            groupCs[static_cast<size_t>(g)].build(c);
+        }
+        // 全局质心（仅用于统计/落表）
+        for (int g = 0; g < strengthGroups; ++g) {
+            for (const auto& c : groupCs[static_cast<size_t>(g)].centroids()) {
+                cent.push_back(c);
+            }
+        }
+    } else {
+        std::printf("[4/5] W1 空间 k-means：%d 簇 × %d 轮…\n", clusters, kmeansIters);
+        texas::w1KMeans(trainPts, clusters, kmeansIters, seed, cent);
+    }
+    std::printf("      k-means 完成（用时 %llds）\n", static_cast<long long>(elapsed()));
+    std::fflush(stdout);
+
+    // ---- 5) 流式指派全部同构类 + 存表 ----
+    std::printf("[5/5] 流式指派全部同构类到最近质心…\n");
+    texas::CentroidSet cs;
+    if (scheme != 1) cs.build(cent);
+    std::vector<uint16_t> bucketOf(nUse, 0);
+    std::vector<int> clusterCount(static_cast<size_t>(clusters), 0);
+    std::vector<double> clusterMeanSum(static_cast<size_t>(clusters), 0.0);
+    for (size_t i = 0; i < nUse; ++i) {
+        const auto& b = boards[entries[i].board];
+        const int hi = entries[i].hole;
+        const texas::Card hole[2] = {static_cast<texas::Card>(hi / 52), static_cast<texas::Card>(hi % 52)};
+        const texas::SparseHist h = texas::turnPotentialHist(sm, hole, b.data());
+        int bi = 0;      // 统计用的全局桶号
+        int sub = 0;     // 写进表的子桶号
+        if (scheme == 1) {
+            const int g = strengthGroupOf(sm, hole, b.data(), 4, strengthGroups, &sBounds);
+            sub = groupCs[static_cast<size_t>(g)].nearest(h);
+            if (sub < 0) sub = 0;
+            bi = g * subClusters + sub;
+        } else {
+            bi = cs.nearest(h);
+            sub = bi;
+        }
+        bucketOf[i] = static_cast<uint16_t>(sub);
+        ++clusterCount[static_cast<size_t>(bi)];
+        double m = 0.0, sd = 0.0;
+        texas::histMoments(h, &m, &sd);
+        clusterMeanSum[static_cast<size_t>(bi)] += m;
+        if ((i + 1) % 2000000 == 0) {
+            std::printf("      %zu/%zu（%llds）\n", i + 1, nUse, static_cast<long long>(elapsed()));
+            std::fflush(stdout);
+        }
+    }
+    std::printf("      指派完成（用时 %llds）\n", static_cast<long long>(elapsed()));
+    std::fflush(stdout);
+
+    texas::PotAwareTable tab;
+    tab.setScheme(scheme, strengthGroups);
+    if (scheme == 1) {
+        tab.strengthBounds() = sBounds;
+        // 扁平索引：g * subClusters + sub
+        tab.groupCentroids().assign(static_cast<size_t>(strengthGroups) * subClusters,
+                                    std::array<int, texas::kRiverAxisBins>{});
+        for (int g = 0; g < strengthGroups; ++g) {
+            const auto& cc = groupCs[static_cast<size_t>(g)].centroids();
+            for (size_t j = 0; j < cc.size(); ++j) {
+                const size_t idx = static_cast<size_t>(g) * subClusters + j;
+                if (idx < tab.groupCentroids().size()) tab.groupCentroids()[idx] = cc[j];
+            }
+        }
+    }
+    tab.keys().reserve(nUse);
+    tab.buckets().reserve(nUse);
+    for (size_t i = 0; i < nUse; ++i) {
+        tab.keys().push_back(entries[i].key);
+        tab.buckets().push_back(bucketOf[i]);
+    }
+    // 簇统计：河牌势能均值 + 成员数
+    tab.centroids() = cent;
+    tab.centroidMean().assign(static_cast<size_t>(clusters), 0.0);
+    tab.centroidCount().assign(static_cast<size_t>(clusters), 0);
+    for (int c = 0; c < clusters; ++c) {
+        const int n = clusterCount[static_cast<size_t>(c)];
+        tab.centroidCount()[static_cast<size_t>(c)] = n;
+        tab.centroidMean()[static_cast<size_t>(c)] =
+            (n > 0) ? clusterMeanSum[static_cast<size_t>(c)] / n : 0.0;
+    }
+
+    {
+        const std::filesystem::path p(outPath);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+    }
+    if (!tab.save(outPath)) {
+        std::printf("!! 写表失败: %s\n", outPath.c_str());
+        return 1;
+    }
+    std::printf("      表已写入 %s（%zu 类 × %d 簇）\n", outPath.c_str(), tab.size(), clusters);
+
+    // ---- 验收 1：簇的河牌势能均值排序 ----
+    std::vector<int> byMean(clusters);
+    for (int i = 0; i < clusters; ++i) byMean[i] = i;
+    std::sort(byMean.begin(), byMean.end(), [&](int a, int b) {
+        return tab.clusterRiverMean()[static_cast<size_t>(a)] < tab.clusterRiverMean()[static_cast<size_t>(b)];
+    });
+    std::printf("\n[验收 1] 簇按河牌势能均值排序后：均值 %.2f → %.2f；成员数 min %d / max %d；空簇 %d\n",
+                tab.clusterRiverMean()[static_cast<size_t>(byMean.front())],
+                tab.clusterRiverMean()[static_cast<size_t>(byMean.back())],
+                *std::min_element(tab.clusterSize().begin(), tab.clusterSize().end()),
+                *std::max_element(tab.clusterSize().begin(), tab.clusterSize().end()),
+                static_cast<int>(std::count(tab.clusterSize().begin(), tab.clusterSize().end(), 0)));
+
+    // ---- 验收 2：覆盖率 ----
+    texas::Rng rng(seed ^ 0x9E3779B97F4A7C15ULL);
+    int hit = 0, checked = 0;
+    for (int i = 0; i < verifyHands; ++i) {
+        texas::Card cards[6];
+        int picked = 0;
+        while (picked < 6) {
+            const texas::Card c = static_cast<texas::Card>(rng() % 52);
+            bool dup = false;
+            for (int j = 0; j < picked; ++j) {
+                if (cards[j] == c) { dup = true; break; }
+            }
+            if (!dup) cards[picked++] = c;
+        }
+        const texas::Card hole[2] = {cards[0], cards[1]};
+        const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+        if (tab.lookup(hole, bd, 4) >= 0) ++hit;
+        ++checked;
+    }
+    std::printf("[验收 2] 运行时查表覆盖率：%d/%d = %.2f%%\n", hit, checked,
+                checked ? 100.0 * hit / checked : 0.0);
+
+    // ---- 验收 3：同桶内平均 W1（新表 vs 现状抽象）----
+    if (verifyHands > 0) {
+        struct V { texas::SparseHist h; double strength = 0.0; int newB = -1; int oldB = -1; };
+        std::vector<V> vs;
+        vs.reserve(static_cast<size_t>(verifyHands));
+        for (int i = 0; i < verifyHands; ++i) {
+            texas::Card cards[6];
+            int picked = 0;
+            while (picked < 6) {
+                const texas::Card c = static_cast<texas::Card>(rng() % 52);
+                bool dup = false;
+                for (int j = 0; j < picked; ++j) {
+                    if (cards[j] == c) { dup = true; break; }
+                }
+                if (!dup) cards[picked++] = c;
+            }
+            const texas::Card hole[2] = {cards[0], cards[1]};
+            const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+            V v;
+            v.h = texas::turnPotentialHist(sm, hole, bd);
+            v.strength = sm.postflopPercentile(hole, bd, 4);
+            v.newB = tab.lookup(hole, bd, 4);
+            vs.push_back(std::move(v));
+        }
+        // 对照口径与 `bp-abstract-eval` 一致：**等质量强度分位分桶**（不是类别加权布局）
+        auto withinStats = [&](bool useNew, double* w1Out, double* dispOut) {
+            std::vector<std::vector<int>> groups(static_cast<size_t>(clusters * 4));
+            for (size_t i = 0; i < vs.size(); ++i) {
+                const int b = useNew ? vs[i].newB : vs[i].oldB;
+                if (b < 0) continue;
+                groups[static_cast<size_t>(b)].push_back(static_cast<int>(i));
+            }
+            double sum = 0.0;
+            long long cnt = 0;
+            double dispSum = 0.0;
+            long long dispCnt = 0;
+            for (const auto& g : groups) {
+                if (g.size() < 2) continue;
+                for (size_t i = 0; i < g.size(); ++i) {
+                    for (size_t j = i + 1; j < g.size(); ++j) {
+                        sum += texas::wasserstein1(vs[static_cast<size_t>(g[i])].h,
+                                                   vs[static_cast<size_t>(g[j])].h);
+                        ++cnt;
+                    }
+                }
+                double mu = 0.0;
+                for (int x : g) mu += vs[static_cast<size_t>(x)].strength;
+                mu /= static_cast<double>(g.size());
+                double var = 0.0;
+                for (int x : g) {
+                    const double d = vs[static_cast<size_t>(x)].strength - mu;
+                    var += d * d;
+                }
+                dispSum += std::sqrt(var / static_cast<double>(g.size())) * static_cast<double>(g.size());
+                dispCnt += static_cast<long long>(g.size());
+            }
+            *w1Out = cnt ? sum / static_cast<double>(cnt) : 0.0;
+            *dispOut = dispCnt ? dispSum / static_cast<double>(dispCnt) : 0.0;
+        };
+        // 现状对照：等质量强度分位（边界固定在本批手牌的分位上）
+        std::vector<double> sVerts;
+        for (const auto& v : vs) sVerts.push_back(v.strength);
+        std::sort(sVerts.begin(), sVerts.end());
+        std::vector<double> sBounds;
+        for (int i = 1; i < clusters; ++i) {
+            sBounds.push_back(sVerts[static_cast<size_t>(static_cast<long long>(i) * sVerts.size() / clusters)]);
+        }
+        for (auto& v : vs) {
+            v.oldB = static_cast<int>(std::upper_bound(sBounds.begin(), sBounds.end(), v.strength) - sBounds.begin());
+        }
+        double wNew = 0, wOld = 0, dNew = 0, dOld = 0;
+        withinStats(true, &wNew, &dNew);
+        withinStats(false, &wOld, &dOld);
+        std::printf("[验收 3] 同桶内平均 W1：新表 %.3f vs 现状强度分位桶 %.3f → %.1f%%\n",
+                    wNew, wOld, wOld > 0 ? (wNew - wOld) / wOld * 100.0 : 0.0);
+        std::printf("        同桶当前强度离散：新表 %.4f vs 现状 %.4f（越接近越好）\n", dNew, dOld);
+        std::printf("        ⇒ 权威口径请用 `bp-abstract-eval`（训练/评估分离 + 固定边界 + 簇数扫描）\n");
+    }
+    std::printf("\n总用时 %llds\n", static_cast<long long>(elapsed()));
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// R64 路线 C：势能桶的**诚实评估**（训练/评估严格分离）
+//
+// M1 探针（2026-11-14 20:47）报的「同桶内 W1 −86%」是**乐观有偏**的：
+// 那次用同一批 8,000 个采样点既做 k-means 训练又做评估（训练点自评）。
+// 本命令用**互不相交**的训练集与评估集重做，并同时给两个指标：
+//
+//   ① 同桶内平均 W1（河牌轴档）——「同桶手的后续街命运有多一致」
+//   ② 同桶内**当前强度分位离散度** —— 转牌的下注/弃牌决策由「强度 vs 底池赔率」主导，
+//      桶如果把强度差很大的手混在一起，即使后续潜力一致，在 CFR 里也必然有害。
+//
+// 三个对照方案（同一批评估手牌、同样簇数）：
+//   (A) 按当前强度分位等质量分桶  ← 现状抽象
+//   (B) 按河牌势能均值等质量分桶    ← 只用一阶矩
+//   (C) W1 空间 k-means（势能分布）  ← robopoker 式
+// ---------------------------------------------------------------------------
+int cmdBpAbstractEval(int argc, char** argv) {
+    const int evalHands = argInt(argc, argv, "--eval-hands", 6000);
+    const int trainHands = argInt(argc, argv, "--train-hands", 40000);
+    const int iters = argInt(argc, argv, "--iters", 32);
+    const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
+    const std::string clusterList = argStr(argc, argv, "--clusters", "16,32,64,128,256");
+    const std::string tablePath = argStr(argc, argv, "--table", "");
+    if (evalHands < 200 || trainHands < 200) {
+        std::printf("!! --eval-hands / --train-hands 需 >= 200\n");
+        return 1;
+    }
+    std::vector<int> kList;
+    {
+        size_t pos = 0;
+        while (pos <= clusterList.size()) {
+            const size_t comma = clusterList.find(',', pos);
+            const std::string tok = clusterList.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            if (!tok.empty()) kList.push_back(std::atoi(tok.c_str()));
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+    if (kList.empty()) {
+        std::printf("!! --clusters 解析为空\n");
+        return 1;
+    }
+
+    texas::StrengthModel& sm = texas::StrengthModel::instance();
+
+    struct Hand {
+        texas::SparseHist hist;
+        double strength = 0.0;
+        double potential = 0.0;
+        texas::Card hole[2] = {0, 0};
+        texas::Card board[4] = {0, 0, 0, 0};
+    };
+    auto sampleHands = [&](int n, uint64_t s, std::vector<Hand>& out) {
+        texas::Rng rng(s);
+        out.clear();
+        out.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            texas::Card cards[6];
+            int picked = 0;
+            while (picked < 6) {
+                const texas::Card c = static_cast<texas::Card>(rng() % 52);
+                bool dup = false;
+                for (int j = 0; j < picked; ++j) {
+                    if (cards[j] == c) { dup = true; break; }
+                }
+                if (!dup) cards[picked++] = c;
+            }
+            const texas::Card hole[2] = {cards[0], cards[1]};
+            const texas::Card bd[4] = {cards[2], cards[3], cards[4], cards[5]};
+            Hand h;
+            h.hist = texas::turnPotentialHist(sm, hole, bd);
+            h.strength = sm.postflopPercentile(hole, bd, 4);
+            double sd = 0.0;
+            texas::histMoments(h.hist, &h.potential, &sd);
+            h.hole[0] = hole[0];
+            h.hole[1] = hole[1];
+            for (int q = 0; q < 4; ++q) h.board[q] = bd[q];
+            out.push_back(std::move(h));
+        }
+    };
+
+    // 训练集与评估集用**不同种子**，保证手牌集合不相交（修 M1 的评估泄漏）
+    std::vector<Hand> train, ev;
+    sampleHands(trainHands, seed ^ 0xA5A5A5A5A5A5A5A5ULL, train);
+    sampleHands(evalHands, seed ^ 0x5A5A5A5A5A5A5A5AULL, ev);
+    std::printf("=== R64 势能桶诚实评估 ===\n训练手牌 %d（k-means 用）| 评估手牌 %d（评分用，集合不相交）| 簇数 %s\n",
+                trainHands, evalHands, clusterList.c_str());
+
+    struct Metrics { double w1 = 0.0; double strengthDisp = 0.0; int used = 0; double maxShare = 0.0; };
+    auto score = [&](const std::vector<int>& bucket, int k) -> Metrics {
+        std::vector<std::vector<int>> groups(static_cast<size_t>(k));
+        for (size_t i = 0; i < ev.size(); ++i) {
+            if (bucket[i] < 0) continue;
+            groups[static_cast<size_t>(bucket[i])].push_back(static_cast<int>(i));
+        }
+        Metrics m;
+        m.used = 0;
+        double w1sum = 0.0;
+        long long w1cnt = 0;
+        double dispSum = 0.0;
+        long long dispCnt = 0;
+        size_t biggest = 0;
+        for (const auto& g : groups) {
+            if (g.size() < 2) continue;
+            ++m.used;
+            biggest = std::max(biggest, g.size());
+            for (size_t i = 0; i < g.size(); ++i) {
+                for (size_t j = i + 1; j < g.size(); ++j) {
+                    w1sum += texas::wasserstein1(ev[static_cast<size_t>(g[i])].hist,
+                                                 ev[static_cast<size_t>(g[j])].hist);
+                    ++w1cnt;
+                }
+            }
+            double mu = 0.0;
+            for (int x : g) mu += ev[static_cast<size_t>(x)].strength;
+            mu /= static_cast<double>(g.size());
+            double var = 0.0;
+            for (int x : g) {
+                const double d = ev[static_cast<size_t>(x)].strength - mu;
+                var += d * d;
+            }
+            var /= static_cast<double>(g.size());
+            dispSum += std::sqrt(var) * static_cast<double>(g.size());
+            dispCnt += static_cast<long long>(g.size());
+        }
+        m.w1 = w1cnt ? w1sum / static_cast<double>(w1cnt) : 0.0;
+        m.strengthDisp = dispCnt ? dispSum / static_cast<double>(dispCnt) : 0.0;
+        m.maxShare = ev.empty() ? 0.0 : static_cast<double>(biggest) / static_cast<double>(ev.size());
+        return m;
+    };
+
+    // 等质量分桶：**边界固定在训练集上**（桶必须是手牌的确定性函数，不能随评估样本变），
+    // 评估集只按固定边界归桶。
+    auto fixedQuantileBuckets = [&](const std::vector<Hand>& hs,
+                                    const std::function<double(const Hand&)>& key,
+                                    const std::vector<double>& bounds) {
+        std::vector<int> bucket(hs.size(), 0);
+        for (size_t i = 0; i < hs.size(); ++i) {
+            const double v = key(hs[i]);
+            const auto it = std::upper_bound(bounds.begin(), bounds.end(), v);
+            bucket[i] = static_cast<int>(it - bounds.begin());
+        }
+        return bucket;
+    };
+    // 从训练集取分位边界
+    auto quantileBounds = [&](const std::vector<Hand>& hs,
+                              const std::function<double(const Hand&)>& key, int k) {
+        std::vector<double> vals;
+        vals.reserve(hs.size());
+        for (const auto& h : hs) vals.push_back(key(h));
+        std::sort(vals.begin(), vals.end());
+        std::vector<double> bounds;
+        for (int i = 1; i < k; ++i) {
+            bounds.push_back(vals[static_cast<size_t>(static_cast<long long>(i) * vals.size() / k)]);
+        }
+        return bounds;
+    };
+
+    std::vector<texas::SparseHist> trainPts;
+    trainPts.reserve(train.size());
+    for (const auto& h : train) trainPts.push_back(h.hist);
+
+    printf("\n%-6s %-34s %10s %10s %8s %8s\n", "簇数", "方案", "同桶W1", "强度离散", "非空桶", "最大簇占比");
+    printf("%s\n", std::string(80, '-').c_str());
+    for (int k : kList) {
+        // (A) 现状抽象：按当前强度分位等质量分桶（边界固定在训练集）
+        {
+            const auto bounds = quantileBounds(train, [](const Hand& h) { return h.strength; }, k);
+            auto b = fixedQuantileBuckets(ev, [](const Hand& h) { return h.strength; }, bounds);
+            const Metrics m = score(b, k);
+            std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%\n", k, "(A) 现状：当前强度分位桶", m.w1,
+                        m.strengthDisp, m.used, m.maxShare * 100.0);
+        }
+        // (B) 势能均值等质量分桶
+        {
+            const auto bounds = quantileBounds(train, [](const Hand& h) { return h.potential; }, k);
+            auto b = fixedQuantileBuckets(ev, [](const Hand& h) { return h.potential; }, bounds);
+            const Metrics m = score(b, k);
+            std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%\n", k, "(B) 势能均值桶（一阶矩）", m.w1,
+                        m.strengthDisp, m.used, m.maxShare * 100.0);
+        }
+        // (C) W1 空间 k-means（robopoker 式），训练集与评估集不相交
+        {
+            std::vector<std::array<int, texas::kRiverAxisBins>> cent;
+            texas::w1KMeans(trainPts, k, iters, seed, cent);
+            texas::CentroidSet cs;
+            cs.build(cent);
+            std::vector<int> b(ev.size(), 0);
+            for (size_t i = 0; i < ev.size(); ++i) b[i] = cs.nearest(ev[i].hist);
+            const Metrics m = score(b, k);
+            std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%\n", k, "(C) 势能 W1-kmeans（robopoker 式）", m.w1,
+                        m.strengthDisp, m.used, m.maxShare * 100.0);
+        }
+        // (E) 直接加载**真实表文件**（走运行时查表路径，含 layered 的强度组叠加）
+        if (!tablePath.empty()) {
+            static texas::PotAwareTable t;
+            static bool loaded = false;
+            if (!loaded) {
+                if (!t.load(tablePath)) {
+                    std::printf("!! 读不到表: %s\n", tablePath.c_str());
+                } else {
+                    std::printf("(已加载表 %s：%zu 类 × %d 簇，scheme=%d，强度组=%d)\n",
+                                tablePath.c_str(), t.size(), t.clusters(), t.scheme(), t.strengthGroups());
+                }
+                loaded = true;
+            }
+            if (!t.keys().empty()) {
+                std::vector<int> b(ev.size(), 0);
+                int miss = 0;
+                for (size_t i = 0; i < ev.size(); ++i) {
+                    const int v = t.lookup(ev[i].hole, ev[i].board, 4);
+                    if (v < 0) ++miss;
+                    b[i] = (v < 0) ? 0 : v;
+                }
+                const int kk = std::max(1, t.clusters());
+                const Metrics m = score(b, kk);
+                std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%%s\n", kk,
+                            "(E) 真实表文件（运行时查表）", m.w1, m.strengthDisp, m.used,
+                            m.maxShare * 100.0, miss ? "  [有未命中]" : "");
+            }
+        }
+        // (D) 分层：先按当前强度切 B1 组，组内再按势能 W1 聚类切 B2 个子桶
+        //     —— 同时保住「当前强度一致性」与「后续潜力一致性」
+        {
+            int B1 = 16;
+            while (B1 > 1 && B1 * 2 > k) B1 /= 2;
+            const int B2 = std::max(1, k / B1);
+            const auto sBounds = quantileBounds(train, [](const Hand& h) { return h.strength; }, B1);
+            std::vector<std::vector<const texas::SparseHist*>> groupTrain(static_cast<size_t>(B1));
+            for (size_t i = 0; i < train.size(); ++i) {
+                const double v = train[i].strength;
+                const int g = static_cast<int>(std::upper_bound(sBounds.begin(), sBounds.end(), v) - sBounds.begin());
+                groupTrain[static_cast<size_t>(g)].push_back(&train[i].hist);
+            }
+            std::vector<texas::CentroidSet> csPerGroup(static_cast<size_t>(B1));
+            for (int g = 0; g < B1; ++g) {
+                if (groupTrain[static_cast<size_t>(g)].empty()) continue;
+                std::vector<texas::SparseHist> pts;
+                pts.reserve(groupTrain[static_cast<size_t>(g)].size());
+                for (const auto* h : groupTrain[static_cast<size_t>(g)]) pts.push_back(*h);
+                std::vector<std::array<int, texas::kRiverAxisBins>> cent;
+                texas::w1KMeans(pts, B2, iters, seed + static_cast<uint64_t>(g), cent);
+                csPerGroup[static_cast<size_t>(g)].build(cent);
+            }
+            std::vector<int> b(ev.size(), 0);
+            for (size_t i = 0; i < ev.size(); ++i) {
+                const double v = ev[i].strength;
+                const int g = static_cast<int>(std::upper_bound(sBounds.begin(), sBounds.end(), v) - sBounds.begin());
+                const int sub = csPerGroup[static_cast<size_t>(g)].nearest(ev[i].hist);
+                b[i] = g * B2 + (sub < 0 ? 0 : sub);
+            }
+            const Metrics m = score(b, B1 * B2);
+            char label[64];
+            std::snprintf(label, sizeof(label), "(D) 分层：强度 %d × 势能 %d", B1, B2);
+            std::printf("%-6d %-34s %10.3f %10.4f %8d %7.1f%%\n", k, label, m.w1,
+                        m.strengthDisp, m.used, m.maxShare * 100.0);
+        }
+        printf("%s\n", std::string(80, '-').c_str());
+    }
+    std::printf("\n判读：\n");
+    std::printf("  同桶W1 越小 = 同桶手的后续街命运越一致（越像「同一信息集」）\n");
+    std::printf("  强度离散 越小 = 同桶手的当前摊牌价值越一致（转牌下注决策靠它）\n");
+    std::printf("  势能桶若在 W1 上赢、但在强度离散上输很多 ⇒ 它拿「未来潜力」换掉了「当前强度」，\n");
+    std::printf("  在 CFR 里属于危险交易（同一信息集里两种强度的手被迫用同一策略）。\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cmd = argc > 1 ? argv[1] : "help";
     if (cmd == "train") return cmdTrain(argc, argv);
@@ -5885,6 +6477,8 @@ int main(int argc, char** argv) {
     if (cmd == "blueprint-distill") return cmdBlueprintDistill(argc, argv);
     if (cmd == "blueprint-eval") return cmdBlueprintEval(argc, argv);
     if (cmd == "bp-abstract-probe") return cmdBpAbstractProbe(argc, argv);
+    if (cmd == "bp-abstract-build") return cmdBpAbstractBuild(argc, argv);
+    if (cmd == "bp-abstract-eval") return cmdBpAbstractEval(argc, argv);
     usage();
     return 0;
 }
