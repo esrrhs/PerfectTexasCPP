@@ -5004,13 +5004,29 @@ bool readBlueprintMetaFile(const std::string& path, BlueprintMeta& m) {
         else if (std::strcmp(k, "pa_street") == 0) m.paStreet = static_cast<int>(v);
         else if (std::strcmp(k, "pa_flop_street") == 0) m.paFlopStreet = static_cast<int>(v);
     }
-    // pa_table 是路径（含 '/' 与 '~'，没有空格），单独按整行读
+    // pa_table / pa_flop_table 是路径（含 '/' 与 '~'，没有空格），单独按整行读。
+    // substr 的起点必须跳过「键名 + 其后的一个空格」：用 sizeof(key)-1 表达，
+    // 消除「手写偏移量算错一格」这类错误。
+    // （历史上这里把 pa_flop_table 写成 substr(13)，多留一个前导空格 ⇒ 翻牌表从 meta 读时
+    //   必然打不开，blueprint-br 报「读不到翻牌势能桶表」。用 sizeof 消除这类差一错误。）
+    // 另外再 trim 一次首尾空白：即使偏移量再错，路径也不会因为多一个空格而失效。
     {
+        static constexpr char kPaTableKey[] = "pa_table ";
+        static constexpr char kPaFlopTableKey[] = "pa_flop_table ";
+        auto trim = [](std::string s) {
+            const char* ws = " \t\r\n";
+            const size_t b = s.find_first_not_of(ws);
+            if (b == std::string::npos) return std::string();
+            const size_t e = s.find_last_not_of(ws);
+            return s.substr(b, e - b + 1);
+        };
         std::ifstream in2(path);
         std::string ln;
         while (std::getline(in2, ln)) {
-            if (ln.rfind("pa_table ", 0) == 0) m.paTablePath = ln.substr(9);
-            else if (ln.rfind("pa_flop_table ", 0) == 0) m.paFlopTablePath = ln.substr(13);
+            if (ln.rfind(kPaTableKey, 0) == 0)
+                m.paTablePath = trim(ln.substr(sizeof(kPaTableKey) - 1));
+            else if (ln.rfind(kPaFlopTableKey, 0) == 0)
+                m.paFlopTablePath = trim(ln.substr(sizeof(kPaFlopTableKey) - 1));
         }
     }
     return hasIters && hasB && hasR;
@@ -5157,7 +5173,7 @@ int cmdBlueprintTrain(int argc, char** argv) {
         const int paFlopStreet = argInt(argc, argv, "--pot-aware-flop-street", 1 /*ST_FLOP*/);
         if (!paFlopPath.empty()) {
             if (!paFlopTab.load(paFlopPath)) {
-                std::printf("!! 读不到翻牌势能桶表: %s\n", paFlopPath.c_str());
+                std::printf("!! 读不到翻牌势能桶表: [%s]\n", paFlopPath.c_str());
                 return 1;
             }
             paFlopPtr = &paFlopTab;
@@ -5169,7 +5185,7 @@ int cmdBlueprintTrain(int argc, char** argv) {
     }
     if (!meta.paTablePath.empty()) {
         if (!paTab.load(meta.paTablePath)) {
-            std::printf("!! 读不到势能桶表: %s\n", meta.paTablePath.c_str());
+            std::printf("!! 读不到势能桶表: [%s]\n", meta.paTablePath.c_str());
             return 1;
         }
         paPtr = &paTab;
@@ -5291,7 +5307,7 @@ int cmdBlueprintBr(int argc, char** argv) {
         if (!paFlopPath.empty()) {
             static texas::FlopPotTable paFlopTab;
             if (!paFlopTab.load(paFlopPath)) {
-                std::printf("!! 读不到翻牌势能桶表: %s\n", paFlopPath.c_str());
+                std::printf("!! 读不到翻牌势能桶表: [%s]\n", paFlopPath.c_str());
                 return 1;
             }
             cfg.paFlopTable = &paFlopTab;
@@ -5301,7 +5317,7 @@ int cmdBlueprintBr(int argc, char** argv) {
         }
         if (!paPath.empty()) {
             if (!paTab.load(paPath)) {
-                std::printf("!! 读不到势能桶表: %s\n", paPath.c_str());
+                std::printf("!! 读不到势能桶表: [%s]\n", paPath.c_str());
                 return 1;
             }
             cfg.paTable = &paTab;

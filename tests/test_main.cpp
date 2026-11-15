@@ -29,6 +29,8 @@
 #include "texas/turncfr.hpp"
 #include "texas/blueprint.hpp"
 #include "texas/blueprint_br.hpp"
+#include "texas/bp_abstract.hpp"
+#include "texas/bp_flop.hpp"
 
 namespace {
 
@@ -2740,6 +2742,105 @@ void testBlueprint() {
     }
 }
 
+// R64 M3 回归：翻牌层势能桶表的查表一致性。
+//
+// 背景（2026-11-15 03:41 实测定位的 bug）：
+//   buildFlopPotTable 把**全局桶号**（强度组 × 组内子簇）写进 buckets_，
+//   而 FlopPotTable::lookup() 又在返回前**再乘一次强度组**（g*b2 + sub），
+//   于是运行时桶号 = g*32 + sub ≥ 256，被上层静默截断到 255
+//   ⇒ 强度组 ≥8（强度分位 ≥0.5）的全部翻牌手塌进同一个桶，翻牌街 ε 4.346 → 14.826。
+//
+// 本测试钉住不变量：**lookup() 必须原样返回表里存的那个桶号**，且必须落在 [0,256)。
+// 旧实现会在这两条上同时失败。
+void testFlopPotTable() {
+    section("FlopPotTable 查表一致性（R64 M3 回归）");
+    using namespace texas;
+
+    constexpr int kGroups = 4;    // 4 个强度组
+    constexpr int kSub = 4;       // 每组 4 个势能子簇（⇒ 全局桶号 = g*4 + sub）
+    constexpr int kMaxBucket = 256;
+
+    // 构造一批翻牌手（板面固定 3 张，洞牌从剩下��牌里取）
+    struct Hand {
+        Card hole[2];
+        Card board[3];
+        uint64_t key;
+        int bucket;
+    };
+    std::vector<Hand> hands;
+    std::vector<uint64_t> seen;
+    Card board[3] = {static_cast<Card>(0), static_cast<Card>(4), static_cast<Card>(8)};
+    for (int a = 0; a < 52; ++a) {
+        if (a == 0 || a == 4 || a == 8) continue;
+        for (int b = a + 1; b < 52; ++b) {
+            if (b == 0 || b == 4 || b == 8) continue;
+            Hand h;
+            h.hole[0] = static_cast<Card>(a);
+            h.hole[1] = static_cast<Card>(b);
+            for (int i = 0; i < 3; ++i) h.board[i] = board[i];
+            h.key = canonicalJointKey(h.hole, h.board, 3);
+            if (std::find(seen.begin(), seen.end(), h.key) != seen.end()) continue;
+            seen.push_back(h.key);
+            hands.push_back(h);
+        }
+    }
+    CHECK(hands.size() > 100);
+
+    // 造表：全局桶号 = 强度组 × 子簇数 + 组内子簇（与 buildFlopPotTable 的存储约定一致）
+    FlopPotTable t;
+    t.setScheme(1, kGroups);
+    t.centroids().assign(kGroups * kSub, std::vector<int>(1, 0));
+    for (size_t i = 0; i < hands.size(); ++i) {
+        const int g = t.strengthGroup(hands[i].hole, hands[i].board, 3);
+        const int sub = static_cast<int>(i % kSub);
+        hands[i].bucket = g * kSub + sub;
+        t.keys().push_back(hands[i].key);
+        t.buckets().push_back(static_cast<uint16_t>(hands[i].bucket));
+    }
+    // keys 必须升序（load 之后用 lower_bound 查）
+    std::vector<size_t> order(hands.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(),
+              [&](size_t x, size_t y) { return hands[x].key < hands[y].key; });
+    FlopPotTable t2;
+    t2.setScheme(1, kGroups);
+    t2.centroids().assign(kGroups * kSub, std::vector<int>(1, 0));
+    t2.keys().clear();
+    t2.buckets().clear();
+    for (size_t idx : order) {
+        t2.keys().push_back(hands[idx].key);
+        t2.buckets().push_back(static_cast<uint16_t>(hands[idx].bucket));
+    }
+
+    const std::string tmp = "/tmp/perfecttexas_flop_table_selftest.bin";
+    CHECK(t2.save(tmp));
+    FlopPotTable loaded;
+    CHECK(loaded.load(tmp));
+    CHECK(loaded.size() == hands.size());
+    CHECK(loaded.strengthGroups() == kGroups);
+
+    // ★ 核心不变量：lookup() 原样返回存储的桶号，且不越界
+    int mismatches = 0;
+    int outOfRange = 0;
+    for (const auto& h : hands) {
+        const int got = loaded.lookup(h.hole, h.board, 3);
+        if (got != h.bucket) ++mismatches;
+        if (got < 0 || got >= kMaxBucket) ++outOfRange;
+    }
+    CHECK_NEAR(static_cast<double>(mismatches), 0.0, 0.5);
+    CHECK_NEAR(static_cast<double>(outOfRange), 0.0, 0.5);
+
+    // 查不到的类返回 -1（调用方据此回落到现状抽象）。
+    // 用一个**牌面点数与表里不同**的板面（表里是 2,3,4，这里是 2,2,3），
+    // 保证它不在表内（同花色置换会把同点数的板面规范化到同一个类）。
+    {
+        Card weirdHole[2] = {static_cast<Card>(3), static_cast<Card>(5)};
+        Card weirdBoard[3] = {static_cast<Card>(0), static_cast<Card>(1), static_cast<Card>(2)};
+        CHECK(loaded.lookup(weirdHole, weirdBoard, 3) == -1);
+    }
+    std::remove(tmp.c_str());
+}
+
 int main() {
     testCards();
     testRules();
@@ -2761,6 +2862,7 @@ int main() {
     testRiverCfr();
     testTurnCfr();
     testBlueprint();
+    testFlopPotTable();
     testSlumbotState();
     testSlumbotLastOpp();
     testAllinAdjusted();

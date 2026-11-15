@@ -79,6 +79,8 @@ std::vector<int> frechetCenterDense(const std::vector<std::vector<int>>& members
 // ---------------------------------------------------------------------------
 namespace {
 constexpr char kFlopMagic[8] = {'B', 'P', 'F', 'L', 'P', '1', '\0', '\0'};
+// key 里的牌桶字段只有 8 bit ⇒ 桶号必须落在 [0, 255]
+constexpr int kMaxCardBucket = 256;
 }
 
 bool FlopPotTable::save(const std::string& path) const {
@@ -170,11 +172,26 @@ int FlopPotTable::lookup(const Card* hole, const Card* board, int boardCount) co
     const auto it = std::lower_bound(keys_.begin(), keys_.end(), k);
     if (it == keys_.end() || *it != k) return -1;
     const size_t idx = static_cast<size_t>(it - keys_.begin());
-    const int sub = static_cast<int>(buckets_[idx]);
-    if (scheme_ != 1) return sub;
-    const int g = strengthGroup(hole, board, boardCount);
-    const int b2 = static_cast<int>(centroids_.size()) / std::max(1, strengthGroups_);
-    return g * b2 + sub;
+    // ⚠️ **存储约定（必须与 buildFlopPotTable 对齐）**：
+    //    本表的 buckets_ 里存的是**全局桶号** = 强度组 × 组内子簇
+    //    （见 build 的 `out->buckets().push_back(base + best)`，base = g * subClusters），
+    //    所以这里**直接返回存储值**即可。
+    //
+    //    历史 bug（2026-11-15 03:41 定位）：此处曾在返回前**再乘一次强度组**
+    //    （`g * b2 + sub`），于是运行时桶号 = g*32 + sub ≥ 256，被上层
+    //    `if (b >= kMaxGroups) b = kMaxGroups - 1;` 截断到 255
+    //    ⇒ 强度组 ≥8（强度分位 ≥0.5）的**全部**翻牌手塌进同一个桶 255，
+    //    翻牌街 ε 从 4.346 涨到 14.826、总 ε 从 25.702 涨到 38.583。
+    //    ⇒ 那一版 M3 臂测的不是「势能分层抽象」，是这个接线 bug。
+    const int b = static_cast<int>(buckets_[idx]);
+    if (b < 0 || b >= kMaxCardBucket) {
+        // 防御性：桶号字段在 key 里只有 8 bit。越界必须**显式报警**，
+        // 否则会像上面那个 bug 一样被上层静默截断、把一半的手牌合并成一个桶。
+        std::fprintf(stderr, "[flop] !! 桶号越界 b=%d（key=%llu）\n", b,
+                     static_cast<unsigned long long>(k));
+        return b < 0 ? -1 : (kMaxCardBucket - 1);
+    }
+    return b;
 }
 
 // ---------------------------------------------------------------------------
