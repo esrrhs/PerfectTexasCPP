@@ -1616,7 +1616,9 @@ int cmdMatch(int argc, char** argv) {
     texas::nn::ModelConfig mcB = mc;
     mcB.hidden = argInt(argc, argv, "--b-hidden", static_cast<int>(mc.hidden));
     mcB.lstmHidden = argInt(argc, argv, "--b-lstm", static_cast<int>(mc.lstmHidden));
-    mcB.ahNet = hasFlag(argc, argv, "--b-ah-net") || mc.ahNet;
+    // B 侧默认 LSTM（对照组通常是旧检查点）；--b-ah-net 显式开。A 侧的
+    // --ah-net 不得外溢，否则 B 装不上旧权重（04:09 闸门确认 H2H 空跑的根因）。
+    mcB.ahNet = hasFlag(argc, argv, "--b-ah-net");
     texas::nn::Actor a[2], b[2];
     texas::nn::Critic ca[2], cb[2];
     for (int s = 0; s < 2; ++s) {
