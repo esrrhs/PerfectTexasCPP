@@ -1,18 +1,16 @@
 #!/bin/zsh
-# R63 P0 pilot 链条 — 2026-11-28
+# R63 P1-L 链条（原 P0 pilot 链条扩展）— 2026-11-28
 #
-# 路线 A（AlphaHoldem 式纯 RL）P0：5M 手 pilot（9766 updates × 512 局）。
-# 配方 = 论文口径：双 ConvNet 表征（--ah-net）+ Trinal-Clip PPO（δ1=3）
-#        + 价值目标截断（δ2/δ3 动态）+ 纯游戏奖励（oracle 0）
-#        + 联赛自动化（PFSP 快照权重 + champion）+ 模型选择 metric（H2H vs stn2）。
-# 预登记判据见 docs/ITERATION_LEDGER.md「R63 P0 启动」：
-#   闸门 = pilot 的 16k H2H vs stn2 ≥ −20 筹码/手 且三锚点不降。
+# P1-L：从 P0 pilot 检查点续训到 100M 手（195313 updates × 512，含已完成 9766）。
+# 配方不变：双 ConvNet（--ah-net）+ Trinal-Clip PPO（δ1=3）+ 价值截断 + 纯游戏奖励
+#        + 联赛自动化（PFSP + champion）+ metric（H2H vs stn2 + 三锚点）。
+# 用户裁决（11-28，对预登记 fallback 的授权延续）：pilot 闸门 solid FAIL 但曲线存活
+#        → 升 P1-L 100M 手（~3.2 天 @ 实测 2.76 ms/手）。
 #
-# 防事故设计（继承 m6/r62 链条教训）：
-#   (1) launchd 托管（KeepAlive）；本脚本单次运行跑完剩余 updates 即退出，
-#       由 launchd 重入；幂等：--resume 续跑 + 剩余 updates 从训练日志推导；
-#   (2) 连续失败 ≥5 次自动停（写 STOP 旗标），防 KeepAlive 崩溃循环；
-#   (3) 完成后自动出闸门报告（best/终局检查点 vs stn2 配对 H2H + 三锚点）。
+# 随跑闸门（预登记）：metric_log 最近 30 个 h2h 读数均值 < −20 筹码/手 → 自动停链条。
+# 其余判读在完成/中检时人工做（solid 斜率、rule/random）。
+#
+# 防事故（继承 m6/r62/p0 教训）：launchd KeepAlive + 幂等续跑 + 连败 5 次自停 + 完成出报告。
 set -u
 
 ROOT=/Users/mingming/project/TexasMCCFR
@@ -25,7 +23,7 @@ STOP_FLAG="$HOME/models/.r63_pilot.STOP"
 FAILS_FILE="$HOME/models/.r63_pilot.fails"
 GATE_LOG="$HOME/models/r63_pilot_gate_report.txt"
 BASELINE=/Users/mingming/models/stn2
-TARGET_UPDATES=9766   # = 5,000,192 手
+TARGET_UPDATES=195313   # = 100,000,256 手（含 pilot 已跑 9766）
 
 [ -f "$STOP_FLAG" ] && exit 0
 [ -f "$DONE_FLAG" ] && exit 0
@@ -41,42 +39,49 @@ fi
 echo $$ > "$PIDFILE"
 trap 'rm -f "$PIDFILE"' EXIT
 
-echo "=== R63 pilot 链条重入 $(date) PID=$$ ===" >> "$LOG"
+# ---- 随跑闸门：h2h 近 30 读数均值 < −20 → 自动停 ----
+if [ -f "$OUT/metric_log.csv" ]; then
+  h=$(tail -30 "$OUT/metric_log.csv" | awk -F, 'NR>0 {s+=$2; n++} END {if (n>0) printf "%.1f", s/n}')
+  if [ -n "$h" ] && [ "$(echo "$h < -20" | bc 2>/dev/null)" = "1" ]; then
+    touch "$STOP_FLAG"
+    echo "!! 随跑闸门触发：h2h 近 30 读数均值 $h < −20 → 停链条 $(date)" >> "$LOG"
+    exit 0
+  fi
+fi
 
-# ---- 进度：从已完成段的训练日志抓最后的 update 号 ----
+# ---- 进度 ----
 u=$(grep -hE "^ +[0-9]+ +512 " "$OUT"/seg_*.log 2>/dev/null | tail -1 | awk '{print $1}')
 u=${u:-0}
 remaining=$((TARGET_UPDATES - u))
+echo "=== R63 P1-L 链条重入 $(date) PID=$$ | 已完成 $u/$TARGET_UPDATES ===" >> "$LOG"
 
 if [ "$remaining" -le 0 ]; then
-  # ---- 完成出闸门报告（预登记判据）----
   {
-    echo "=== R63 P0 闸门报告 $(date) ==="
+    echo "=== R63 P1-L 终局报告 $(date) ==="
     echo "训练量：$u updates × 512 = $((u * 512)) 手（目标 $((TARGET_UPDATES * 512))）"
     CAND="$OUT/best"
     [ -d "$CAND" ] || CAND="$OUT"
     echo "被评检查点：$CAND"
-    echo "--- metric_log 末 5 行（每行 = 一次间隔评估；h2h 列即 vs stn2 配对 16k 手）---"
-    tail -5 "$OUT/metric_log.csv" 2>/dev/null
-    echo "--- 训练内 best 行 ---"
-    sort -t, -k2 -g "$OUT/metric_log.csv" 2>/dev/null | tail -3
-    echo "--- 终局确认（新 seed 88488，独立于训练内 metric 口径）---"
+    echo "--- metric_log 末 8 行 ---"
+    tail -8 "$OUT/metric_log.csv" 2>/dev/null
+    echo "--- 训练内 best（锚点全正 + h2h 创新高）---"
+    awk -F, '$7==1' "$OUT/metric_log.csv" 2>/dev/null | tail -5
+    echo "--- 终局确认（seed 88488）---"
     "$BIN" match --a "$CAND" --b "$BASELINE" --hands 8000 --seed 88488 --ah-net
     "$BIN" eval --resume "$CAND" --vs solid --hands 4000 --seed 31337 --ah-net
     "$BIN" eval --resume "$CAND" --vs rule --hands 4000 --seed 31337 --ah-net
     "$BIN" eval --resume "$CAND" --vs random --hands 4000 --seed 31337 --ah-net
-    echo "--- 判据（预登记）：16k H2H ≥ -20 筹码/手 且 rule/random/solid 全正 → 过闸 ---"
+    echo "--- P2 建议：best 检查点进外部 12k 终审（≥ −0.218 采纳，泥泞区升两侧各 29k）---"
   } > "$GATE_LOG" 2>&1
-  echo "gate report written $(date)" >> "$LOG"
+  echo "P1-L gate report written $(date)" >> "$LOG"
   touch "$DONE_FLAG"
   exit 0
 fi
 
-# ---- 剩余 updates 续跑（--resume 幂等）----
-rm -f "$FAILS_FILE.bak"
+# ---- 续跑 ----
 seg="$OUT/seg_$(date +%Y%m%d_%H%M%S).log"
 mkdir -p "$OUT"
-echo "续跑：已完成 $u updates，剩余 $remaining → $seg" >> "$LOG"
+echo "续跑：剩余 $remaining updates → $seg" >> "$LOG"
 
 /usr/bin/caffeinate -is "$BIN" train \
   --out "$OUT" --resume "$OUT" --seed 63001 \
@@ -86,12 +91,11 @@ echo "续跑：已完成 $u updates，剩余 $remaining → $seg" >> "$LOG"
   --league 0.30 --rule-prob 0.05 --random-prob 0.05 \
   --league-auto --league-rr-hands 500 --league-window 8 --champion-prob 0.10 \
   --metric-baseline "$BASELINE" --metric-h2h-hands 8000 --metric-anchor-hands 4000 \
-  --eval-every 100 --eval-games 512 > "$seg" 2>&1
+  --eval-every 200 --eval-games 512 > "$seg" 2>&1
 rc=$?
 
-# 段尾自检：日志里必须有 update 行且无致命错误
 if [ "$rc" -eq 0 ] && grep -qE "^ +[0-9]+ +512 " "$seg"; then
-  echo > "$FAILS_FILE"   # 清零连败计数
+  echo > "$FAILS_FILE"
   echo "段完成 rc=0 $(date)" >> "$LOG"
 else
   n=$(($(cat "$FAILS_FILE" 2>/dev/null || echo 0) + 1))

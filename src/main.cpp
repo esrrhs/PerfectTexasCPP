@@ -552,8 +552,21 @@ int cmdTrain(int argc, char** argv) {
     // 不允许静默喂零张量（那会变成不可诊断的垃圾策略）。
     if (mc.ahNet && !resumeDir.empty() &&
         std::filesystem::exists(resumeDir + "/actor0.pt")) {
-        std::printf("!! --ah-net 从零训练，不能 --resume 旧 LSTM 检查点\n");
-        return 1;
+        // 已有检查点时区分类型：ahNet（card_conv1 键存在）可续跑；LSTM 拒。
+        // 只查键不整载，缺键 = LSTM 旧检查点。
+        bool resumeIsAh = false;
+        try {
+            torch::serialize::InputArchive probe;
+            probe.load_from(resumeDir + "/actor0.pt");
+            torch::serialize::InputArchive sub;
+            probe.read("card_conv1", sub);
+            resumeIsAh = true;
+        } catch (const std::exception&) {
+        }
+        if (!resumeIsAh) {
+            std::printf("!! --ah-net 不能 --resume 旧 LSTM 检查点（ahNet 检查点可正常续跑）\n");
+            return 1;
+        }
     }
     if (mc.ahNet && sharedActor) {
         std::printf("!! --ah-net 暂不支持 --shared-actor\n");
