@@ -588,6 +588,37 @@ void testLeague() {
     CHECK(emptyPool.empty());
     CHECK(emptyPool.size() == 0);
     CHECK(emptyPool.at(0, 0) == nullptr);
+
+    // 7) R63 P0-4：权重向量与快照队列同步维护。push/淘汰/瘦身之后
+    //    recentW/archiveW 的长度必须与队列一致，新快照权重 1.0（中性）。
+    HistoricalPool wpool;
+    for (int u = 1; u <= 40; ++u) wpool.push(mk(u), 4, 8);
+    CHECK(wpool.recentW.size() == wpool.recent.size());
+    CHECK(wpool.archiveW.size() == wpool.archive.size());
+    bool weightsNeutral = true;
+    for (double w : wpool.recentW) {
+        if (w != 1.0) weightsNeutral = false;
+    }
+    for (double w : wpool.archiveW) {
+        if (w != 1.0) weightsNeutral = false;
+    }
+    CHECK(weightsNeutral);
+    // 赋非中性权重后再 push：recent 淘汰最老的同时淘汰对应权重，新权重 1.0。
+    for (size_t i = 0; i < wpool.recentW.size(); ++i) wpool.recentW[i] = double(i + 2);
+    wpool.push(mk(41), 4, 8);
+    CHECK(wpool.recentW.size() == wpool.recent.size());
+    CHECK(wpool.recentW.back() == 1.0);
+    CHECK(wpool.recentW.front() == 3.0);  // 旧 [2,3,4,5] 淘汰 2 → [3,4,5,1]
+    // archive 瘦身保留偶数位：权重必须与保留的快照一一对应。
+    HistoricalPool apool;
+    for (int u = 1; u <= 4; ++u) apool.push(mk(u), 0, 4);
+    for (size_t i = 0; i < apool.archiveW.size(); ++i) apool.archiveW[i] = double(i + 1);
+    apool.push(mk(5), 0, 4);  // size 5 > 4 → 隔一丢一：保留 0,2,4 位（update 1,3,5）
+    CHECK(int(apool.archive.size()) == 3);
+    CHECK(apool.archiveW.size() == 3);
+    CHECK(apool.archive[0]->update == 1 && apool.archiveW[0] == 1.0);
+    CHECK(apool.archive[1]->update == 3 && apool.archiveW[1] == 3.0);
+    CHECK(apool.archive[2]->update == 5 && apool.archiveW[2] == 1.0);
 }
 
 // ---------------------------------------------------------------- 动作级集成

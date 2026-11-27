@@ -319,18 +319,32 @@ const Snapshot* HistoricalPool::at(int tier, int index) const {
 void HistoricalPool::push(const std::shared_ptr<Snapshot>& snap, int recentCap, int archiveCap) {
     if (!snap) return;
     recent.push_back(snap);
+    // 权重向量与快照队列同步维护：新快照权重 1.0（中性），淘汰最老的同时淘汰权重。
+    recentW.push_back(1.0);
     if (recentCap < 0) recentCap = 0;
-    while (static_cast<int>(recent.size()) > recentCap) recent.erase(recent.begin());
+    while (static_cast<int>(recent.size()) > recentCap) {
+        recent.erase(recent.begin());
+        if (!recentW.empty()) recentW.erase(recentW.begin());
+    }
 
     archive.push_back(snap);
+    archiveW.push_back(1.0);
     if (archiveCap < 1) archiveCap = 1;
     // 满了隔一个丢一个：保留的间隔翻倍，越老越稀疏但永不整体消失。
     while (static_cast<int>(archive.size()) > archiveCap) {
         std::vector<std::shared_ptr<Snapshot>> thinned;
+        std::vector<double> thinnedW;
         thinned.reserve(archive.size() / 2 + 1);
-        for (size_t i = 0; i < archive.size(); i += 2) thinned.push_back(archive[i]);
+        thinnedW.reserve(archive.size() / 2 + 1);
+        for (size_t i = 0; i < archive.size(); i += 2) {
+            thinned.push_back(archive[i]);
+            if (i < archiveW.size()) thinnedW.push_back(archiveW[i]);
+        }
         archive.swap(thinned);
+        archiveW.swap(thinnedW);
     }
+    if (archiveW.size() != archive.size()) archiveW.assign(archive.size(), 1.0);
+    if (recentW.size() != recent.size()) recentW.assign(recent.size(), 1.0);
 }
 
 namespace {
@@ -2609,7 +2623,29 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 const std::vector<std::shared_ptr<Snapshot>>& v =
                     wantArchive ? pool->archive : pool->recent;
                 oppTier = wantArchive ? 1 : 0;
+                // R63 P0-4：联赛自动化开（且权重向量与池对齐）时按 PFSP 权重
+                // 轮盘抽快照（越输给谁越多打谁）；否则保持均匀抽样（旧口径）。
                 oppIdx = static_cast<int>(rng() % v.size());
+                if (cfg.snapshotWeighted) {
+                    const std::vector<double>& w =
+                        wantArchive ? pool->archiveW : pool->recentW;
+                    if (w.size() == v.size()) {
+                        double wsum = 0.0;
+                        for (double x : w) wsum += std::max(0.0, x);
+                        if (wsum > 0.0) {
+                            std::uniform_real_distribution<double> uw(0.0, 1.0);
+                            double rw = uw(rng) * wsum;
+                            for (size_t k = 0; k < w.size(); ++k) {
+                                const double p = std::max(0.0, w[k]);
+                                if (rw < p) {
+                                    oppIdx = static_cast<int>(k);
+                                    break;
+                                }
+                                rw -= p;
+                            }
+                        }
+                    }
+                }
             } else if (r < wHist + wRule) {
                 oppRole = ROLE_RULE;
             } else if (r < wHist + wRule + wRand) {

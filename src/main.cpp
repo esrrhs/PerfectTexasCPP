@@ -119,6 +119,10 @@ void usage() {
         "                     [--range-eq N] [--range-eq-iters N]\n"
         "                     [--search-opp-prob F] [--search-opp-samples N]\n"
         "                     [--expert-prob F] [--expert-samples N]\n"
+        "                     [--metric-baseline DIR] [--metric-h2h-hands N]\n"
+        "                     [--metric-anchor-hands N] [--metric-hidden N] [--metric-lstm N]\n"
+        "                     [--league-auto] [--league-rr-hands N] [--league-window N]\n"
+        "                     [--champion-prob F] [--league-beta F]\n"
         "  perfecttexas eval  --resume DIR [--ensemble DIR]... [--vs rule|random|pro|search|solid|mix|self]\n"
         "                     [--hands N] [--seed N] [--policy-search N] [--range-search N]\n"
         "                     [--temp F] [--greedy]\n"
@@ -663,6 +667,29 @@ int cmdTrain(int argc, char** argv) {
     const int criticReplay = argInt(argc, argv, "--critic-replay", 0);
     const int criticReplayEpochs = argInt(argc, argv, "--critic-replay-epochs", 2);
 
+    // ---- R63 P0-3：模型选择 metric ----
+    // 历史上选检查点只能靠外部通道（R58 证明离线代理与强度脱钩、外部 10.4h/臂
+    // 不可负担）。这里在训练内 eval 间隔加一个唯一被验证过的内部筛子：
+    // H2H vs 基线检查点（fastloop 口径：配对发牌、T=1 采样），配 rule/random/
+    // solid 三锚点做机制崩坏硬门。metric 主量 = H2H 筹码/手；best 检查点另存
+    // outDir/best，逐次读数追加 outDir/metric_log.csv。
+    const std::string metricBaselineDir = argStr(argc, argv, "--metric-baseline", "");
+    const int metricH2hHands = argInt(argc, argv, "--metric-h2h-hands", 8000);
+    const int metricAnchorHands = argInt(argc, argv, "--metric-anchor-hands", 4000);
+    const int metricHidden = argInt(argc, argv, "--metric-hidden", static_cast<int>(mc.hidden));
+    const int metricLstm = argInt(argc, argv, "--metric-lstm", static_cast<int>(mc.lstmHidden));
+
+    // ---- R63 P0-4：联赛自动化 ----
+    // 每 eval 间隔跑一次小型循环赛：当前策略 vs 池内最近 K 个快照（champion
+    // 本身也测），按 PFSP 重设快照抽样权重（越输给谁越多打谁）；champion
+    // （metric 最优检查点）作为一类额外联赛对手入池。吞吐止损：间隔评估的
+    // 总手数由 --league-rr-hands 控制，默认每成员 500 手。
+    const bool leagueAuto = hasFlag(argc, argv, "--league-auto");
+    const int leagueRrHands = argInt(argc, argv, "--league-rr-hands", 500);
+    const int leagueWindow = argInt(argc, argv, "--league-window", 8);
+    const float championProb = static_cast<float>(argDouble(argc, argv, "--champion-prob", 0.10));
+    const float leagueBeta = static_cast<float>(argDouble(argc, argv, "--league-beta", 4.0));
+
     // 状态条件信任域的冻结基座（只读、eval、不与 learner 共享参数）。
     texas::nn::Actor anchorActor[2];
     const std::string anchorDir = argStr(argc, argv, "--anchor-model", "");
@@ -681,6 +708,36 @@ int cmdTrain(int argc, char** argv) {
         std::printf("anchor: %s | coef=%.2f | 只锚 pot<%.0f\n", anchorDir.c_str(),
                     pcfg.anchorCoef, pcfg.anchorMaxPot);
     }
+
+    // R63 P0-3：metric 基线（通常是 stn2）只加载 actor（配对 H2H 不需要 critic）。
+    // 网络尺寸默认与训练一致；基线不同尺寸时用 --metric-hidden/--metric-lstm。
+    texas::nn::Actor metricBase[2];
+    bool hasMetric = false;
+    if (!metricBaselineDir.empty()) {
+        texas::nn::ModelConfig mbc;
+        mbc.hidden = metricHidden;
+        mbc.lstmHidden = metricLstm;
+        for (int s = 0; s < 2; ++s) {
+            metricBase[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mbc));
+        }
+        if (loadActors(metricBase, metricBaselineDir)) {
+            for (int s = 0; s < 2; ++s) metricBase[s]->eval();
+            hasMetric = true;
+            std::printf("metric baseline: %s | h2h %d 手 | 锚点 %d 手（best 写 %s/best，逐次读数 %s/metric_log.csv）\n",
+                        metricBaselineDir.c_str(), metricH2hHands, metricAnchorHands,
+                        outDir.c_str(), outDir.c_str());
+        } else {
+            std::printf("!! metric baseline 加载失败: %s（metric 关闭）\n",
+                        metricBaselineDir.c_str());
+        }
+    }
+
+    // R63 P0-3/P0-4：champion（metric 最优检查点）常驻内存，作为一类联赛对手。
+    // 指针稳定性：对象只创建一次，之后原地拷参数，extraOpponents 指针不换。
+    texas::nn::Actor champion[2];
+    bool hasChampion = false;
+    int championUpdate = -1;
+    double bestH2h = 0.0;
 
     // 设备与行动模型分离：rollout / 评估始终用 CPU 上的 models（避免每个决策
     // 都做一次 H2D 拷贝，也避免 MPS 在多线程采样下不安全）；Learner 用一份
@@ -859,6 +916,13 @@ int cmdTrain(int argc, char** argv) {
     // 训练采样温度：默认 1.0（重要性比值要求行为策略=待优化策略）。
     // 改它等于把"待优化的策略"换成 τ 温度版本——部署用 τ 时可以试同温度训练。
     rcfg.policyTemp = static_cast<float>(argDouble(argc, argv, "--policy-temp", 1.0));
+    // R63 P0-4：联赛自动化开 PFSP 快照权重轮盘（champion 的入池在首个 best
+    // 诞生时挂进 rcfg.extraOpponents，见 eval 块）。
+    if (leagueAuto) {
+        rcfg.snapshotWeighted = true;
+        std::printf("league auto: PFSP 快照权重（beta=%.1f）| 循环赛 %d 手/成员 | 窗口 %d | champion-prob %.2f\n",
+                    leagueBeta, leagueRrHands, leagueWindow, championProb);
+    }
     // 专家迭代用河牌搜索标签，与脚本教师共用同一条蒸馏损失。打开专家时
     // 脚本教师整体关掉（含翻前），这样实验里只有"搜索改进"这一个标签来源，
     // 归因不会和脚本教师混在一起；需要两者叠加时把 --teacher-coef 单独设。
@@ -1254,6 +1318,114 @@ int cmdTrain(int argc, char** argv) {
                 100 * stats.vsRandom / g, 100 * stats.vsPro / g, 100 * stats.vsSearch / g,
                 100 * stats.vsSolid / g, 100 * stats.vsFolder / g);
             std::fflush(stdout);
+
+            // ---- R63 P0-3：模型选择 metric（H2H vs 基线 + 锚点硬门）----
+            // 配对发牌 + 固定 seed：同一检查点的读数确定，跨间隔可配对比较。
+            double h2hVal = 0.0;
+            bool gatesPass = false;
+            if (hasMetric) {
+                const texas::EvalResult vso =
+                    texas::evalVsSolid(models.actor, metricAnchorHands, 31337);
+                const texas::EvalResult h2h =
+                    texas::evalMatch(models.actor, metricBase, metricH2hHands, 424242);
+                h2hVal = h2h.chipsPerHand;
+                gatesPass = (vr.chipsPerHand > 0.0) && (vn.chipsPerHand > 0.0) &&
+                            (vso.chipsPerHand > 0.0);
+                std::printf("         [metric] h2h vs %s %+8.2f±%.2f | solid %+7.2f±%.2f | 门 %s",
+                            metricBaselineDir.c_str(), h2h.chipsPerHand, h2h.stderr,
+                            vso.chipsPerHand, vso.stderr, gatesPass ? "PASS" : "FAIL");
+                if (gatesPass && (championUpdate < 0 || h2h.chipsPerHand > bestH2h)) {
+                    bestH2h = h2h.chipsPerHand;
+                    championUpdate = u;
+                    if (!hasChampion) {
+                        for (int s = 0; s < 2; ++s) {
+                            champion[s] = texas::nn::cloneActor(models.actor[s]);
+                            champion[s]->eval();
+                        }
+                        hasChampion = true;
+                        // champion 入联赛：mixedFrozen + extraOpponents 通路，
+                        // 占比 --champion-prob（0 = 只当 best 存档、不进联赛）。
+                        if (championProb > 0.0f && !hasFrozen && !hasExtra) {
+                            rcfg.extraOpponents[0][0] = &champion[0];
+                            rcfg.extraOpponents[0][1] = &champion[1];
+                            rcfg.extraOpponentCount = 1;
+                            rcfg.extraOpponentProb = championProb;
+                            rcfg.mixedFrozen = true;
+                            std::printf(" | champion 入联赛（占比 %.2f）", championProb);
+                        }
+                    } else {
+                        // 指针已挂在 rcfg 上：原地拷参数，不重建对象。
+                        torch::NoGradGuard ng;
+                        for (int s = 0; s < 2; ++s) {
+                            auto dp = champion[s]->parameters();
+                            auto sp = models.actor[s]->parameters();
+                            if (dp.size() == sp.size()) {
+                                for (size_t i = 0; i < dp.size(); ++i) {
+                                    dp[i].data().copy_(sp[i].data());
+                                }
+                            }
+                        }
+                    }
+                    saveModels(models.actor, models.critic, outDir + "/best");
+                    std::FILE* f = std::fopen((outDir + "/best/best.txt").c_str(), "w");
+                    if (f) {
+                        std::fprintf(f, "update=%d h2h=%.4f rule=%.3f random=%.3f solid=%.3f\n", u,
+                                     h2h.chipsPerHand, vr.chipsPerHand, vn.chipsPerHand,
+                                     vso.chipsPerHand);
+                        std::fclose(f);
+                    }
+                    std::printf(" | ★ best（写入 %s/best）", outDir.c_str());
+                }
+                std::printf("\n");
+                const std::string logPath = outDir + "/metric_log.csv";
+                if (!std::filesystem::exists(logPath)) {
+                    std::FILE* f = std::fopen(logPath.c_str(), "w");
+                    if (f) {
+                        std::fprintf(f, "update,h2h,rule,random,solid,best_h2h,is_best\n");
+                        std::fclose(f);
+                    }
+                }
+                std::FILE* f = std::fopen(logPath.c_str(), "a");
+                if (f) {
+                    std::fprintf(f, "%d,%.4f,%.3f,%.3f,%.3f,%.4f,%d\n", u, h2hVal,
+                                 vr.chipsPerHand, vn.chipsPerHand, vso.chipsPerHand, bestH2h,
+                                 (u == championUpdate) ? 1 : 0);
+                    std::fclose(f);
+                }
+                std::fflush(stdout);
+            }
+
+            // ---- R63 P0-4：联赛自动化（循环赛 → PFSP 快照权重）----
+            // 只测 recent 的最近 window 个成员（新快照 push 之后不属于本窗口）。
+            // x = 每手 BB；w = exp(-beta·x)（越输越多打），clamp 防单点爆炸。
+            if (leagueAuto && static_cast<int>(pool.recent.size()) > 0) {
+                const int K =
+                    std::min<int>(leagueWindow, static_cast<int>(pool.recent.size()));
+                const int startIdx = static_cast<int>(pool.recent.size()) - K;
+                if (static_cast<int>(pool.recentW.size()) < static_cast<int>(pool.recent.size())) {
+                    pool.recentW.assign(pool.recent.size(), 1.0);
+                }
+                double wsum = 0.0;
+                std::printf("         [league] rr:");
+                for (int k = 0; k < K; ++k) {
+                    const int idx = startIdx + k;
+                    const texas::Snapshot* snapP = pool.at(0, idx);
+                    if (!snapP) continue;
+                    const texas::EvalResult rr =
+                        texas::evalMatch(models.actor, snapP->actor, leagueRrHands, 97531);
+                    const double x = rr.chipsPerHand / 100.0;
+                    double w = std::exp(-static_cast<double>(leagueBeta) * x);
+                    w = std::min(50.0, std::max(0.02, w));
+                    pool.recentW[static_cast<size_t>(idx)] = w;
+                    wsum += w;
+                    std::printf(" u%d %+7.1f(w%.2f)", snapP->update, rr.chipsPerHand, w);
+                }
+                if (wsum <= 0.0) {
+                    for (double& wv : pool.recentW) wv = 1.0;
+                }
+                std::printf("\n");
+                std::fflush(stdout);
+            }
 
             auto snap = std::make_shared<texas::Snapshot>();
             snap->update = u;

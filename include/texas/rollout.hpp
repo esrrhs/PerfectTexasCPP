@@ -71,6 +71,11 @@ struct Snapshot {
 struct HistoricalPool {
     std::vector<std::shared_ptr<Snapshot>> recent;
     std::vector<std::shared_ptr<Snapshot>> archive;
+    // R63 P0-4（联赛自动化）：与 recent/archive 一一对应的抽样权重（PFSP：
+    // 越输给谁越多打谁）。空向量 = 均匀抽样（默认，历史行为逐位不变）。
+    // push 会同步维护这两个向量（淘汰/瘦身时权重跟着走，新快照权重 1.0）。
+    std::vector<double> recentW;
+    std::vector<double> archiveW;
 
     bool empty() const { return recent.empty() && archive.empty(); }
     size_t size() const { return recent.size() + archive.size(); }
@@ -96,6 +101,9 @@ struct RolloutConfig {
     // 联赛配比。三个概率都是"**这一局**有一个座位是这类对手"的概率，
     // 另一个座位一定是当前策略（见 collectRollout 的按局分配）。
     float historicalProb = 0.30f;  // 历史快照
+    // R63 P0-4（联赛自动化）：抽历史快照时按池内权重（recentW/archiveW）
+    // 轮盘抽样（PFSP），而不是均匀。false = 均匀（历史行为不变）。
+    bool snapshotWeighted = false;
     float ruleProb = 0.15f;        // 规则机器人
     float randomProb = 0.05f;      // 均匀随机
     float proProb = 0.0f;          // 胜率机器人（风格与规则机器人不同）
