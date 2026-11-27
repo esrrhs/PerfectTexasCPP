@@ -2846,3 +2846,95 @@ argv 分词自检通过（R62 v1 事故的反面）。
   （全量本地 ≈1–2 周）；不过 → 路线 A 本地判死（只剩路线 B，须重新调研）。
 - 基线状态：新 `build/` 目录全量编译通过，**54881 条断言 0 失败**（原 `build_rl` 缓存绑死改名前
   路径 `PerfectTexasCPP`，弃用）。
+
+#### (2) P0-3/P0-4 完成回执（2026-11-27，commit 3b02faf，54892 断言全绿）
+
+- **P0-3 模型选择 metric**（`src/main.cpp` cmdTrain）：
+  - `--metric-baseline DIR`（默认关；pilot 给 `~/models/stn2`）+ `--metric-h2h-hands`（默认 8000，
+    ×2 座位 = 16k fastloop 口径）+ `--metric-anchor-hands`（默认 4000 solid；rule/random 沿用
+    既有 eval-games）。
+  - 每 eval 间隔：H2H vs 基线（`evalMatch` 配对发牌、固定 seed 424242、T=1）+ solid 锚点；
+    **硬门 = rule/random/solid 三锚点全正**，门内且 H2H 创新高 → 存 `outDir/best`（含 best.txt）
+    + clone 常驻内存当 champion；逐次读数追加 `outDir/metric_log.csv`。
+- **P0-4 联赛自动化**（`rollout.hpp/cpp` + cmdTrain）：
+  - `HistoricalPool` 增 `recentW/archiveW` 权重向量（push/淘汰/瘦身同步维护，单测钉住对齐不变量）；
+  - `--league-auto` 开 PFSP 快照权重轮盘：每 eval 间隔当前策略 vs 池内最近 `--league-window`
+    （默认 8）个快照打 `--league-rr-hands`（默认 500）手循环赛，`w = exp(−β·BB/手)`
+    （`--league-beta` 默认 4.0，clamp [0.02, 50]），越输给谁越多打谁；
+  - champion 经既有 `mixedFrozen + extraOpponents` 通路入联赛（`--champion-prob` 默认 0.10），
+    指针稳定性：对象只建一次、原地拷参数。`snapshotWeighted=false` 时行为逐位不变。
+  - 冒烟验证（6 updates 小跑）：metric 闸门/FAIL、rr 权重（u3 快照 −140.3 筹码/手 → w=50 clamp）、
+    champion 未过门不入联赛，全部按设计工作。吞吐止损符合：eval 间隔增加的手数 ~32k（默认参数），
+    占每轮训练成本 <10%。
+
+### R63 P0-1/P0-2 完成 + pilot 启动 —— 2026-11-28 —— 论文核实回执 + AlphaHoldem 配方落地 + 5M 手开跑
+
+#### (1) 论文核实（后台调研 agent，44 次检索/全文核验，关键勘误）
+
+- **题名勘误**：真论文 = "AlphaHoldem: High-Performance AI for Heads-Up No-Limit Poker via
+  End-to-End Reinforcement Learning"，**Enmin Zhao, Renye Yan, Jinqiu Li, Kai Li, Junliang Xing**，
+  AAAI-22 pp.4689–4697。**arXiv:2205.04381 是无关论文**（AlphaHoldem 无 arXiv 预印本）；
+  执行方案里引用的作者表属于另一篇 DecisionHoldem（CFR 系）。扩展版（配方细节主来源）=
+  OpenHoldem benchmark 论文 arXiv:2012.06168 v4（其 A_RL 基线即 AlphaHoldem）。
+- **表征勘误（推翻执行方案的假设）**：**没有 AON、没有自编码器、没有 LSTM**。有效状态 =
+  两个稀疏二值张量：牌张 **6 通道 × 4 × 13**（底牌/翻/转/河/公共/全部，行=花色列=点数）、
+  动作张 **24 通道 × 4 × 9**（4 街 × 每街 6 个连续动作槽 × 行 p1/p2/和/合法 × 9 档下注选项
+  fold/check/call/0.5×/0.75×/1×/1.5×/2×池/全下）。双 **ConvNet**（各自独立参数）→ 展平 →
+  FC 融合 → policy+value 头，共 8.6M 参数。
+- **pseudo-Siamese 本义**：指 card/action **两条编码支路结构孪生但参数不共享**（论文原话
+  "we first isolate the parameter-sharing"），与两个座位无关。座位信息在动作张的 p1/p2 行里。
+- **多任务 loss 勘误**：论文的 "multi-task self-play loss" = **Trinal-Clip PPO**（policy+value），
+  无对手动作预测等辅助任务。Trinal-Clip：δ1=3（负优势样本的比值上界从 1+ε 放宽到 δ1）；
+  价值目标截断 **δ2/δ3 = 双方整手已投入筹码**（动态，0–20,000）。ε=0.2、γ=0.999、GAE λ=0.95、
+  Adam 3e-4、batch 16,384（8 卡）。entropy/value coef/epochs 论文未给。
+- **规模勘误（影响全量天数推算）**：论文训练量 = **50k iterations × 131,072 样本 ≈ 6.5B 样本**
+  （≈ 数亿手量级），不是执行方案假设的 1e8 手 ⇒ **P1-L 全量本地天数要按 pilot 实测单价重算**；
+  消融口径 0.65B 样本 8 卡 8.4h。
+- **联赛**：K-Best Self-Play（按 ELO 选 K 个幸存历史版本，K 未给，无 PFSP/无 exploiter）；
+  论文还说「加 value-clip 后总 loss 小的模型一般更强，可直接当训练期选择信号」。
+- **成绩口径**：vs Slumbot **+111.56 ± 16.06 mbb/h**（100k 手，200bb $20,000）；LBR 反而输它。
+- 官方训练代码不存在（数据仓库已 404）；非官方参考 bupticybee/AlphaNLHoldem（有偏离，仅参考）。
+
+#### (2) 实现落地（本次提交，54921 条断言全绿）
+
+| 项 | 实现 | 位置 |
+|---|---|---|
+| P0-1 表征 | `kCardTensor`(312)+`kActTensor`(864) 编码进 Obs/Transition；牌/动作通道随历史累积；每街留最近 6 动作，加注按 delta/potBefore 最近邻映射 9 档；当前合法掩码写末槽行 3 | `features.cpp encodeAhTensors` |
+| P0-1 网络 | `ModelConfig::ahNet`：双 ConvNet（card 4×13→s2→s2→1×4；act 4×9→s2→s2→1×3，宽 16/32/64，两支参数独立）取代 LSTM；l1 切分宽度从实际张量推导；前向缺张量抛错；ahNet↔LSTM 检查点互相拒绝加载 | `nn.hpp/cpp` |
+| P0-2 loss | `--trinal-clip δ1`（负优势比值上界 δ1）+ `--value-clip`（目标 clamp(ret, −已投入我, +已投入对手)，contrib 随训练路径采集） | `ppo.hpp`、`learner.cpp update/updateActorOnly/updateCriticOnly` |
+| 兼容守卫 | `--ah-net` 与 teacher/rangeEq/search/shared-actor/旧检查点 resume 显式互斥（拒绝而非静默喂零张量） | `main.cpp cmdTrain` |
+| 测试 | `testAhNet`：张量编码不变量（底牌格、翻牌累积、3x 开牌落 1.5x 档、合法掩码）、前向/反向、存取回环、双向拒绝、带 Trinal-Clip+价值截断的完整 Learner 更新、policyMove 部署路径 | `tests/test_main.cpp` |
+
+#### (3) 成本实测（决定 threads/workers 配置）
+
+| 配置 | s/update（512 局） |
+|---|---|
+| LSTM 旧配方（threads 默认 10） | 1.66 |
+| ahNet threads 10 | 6.06 |
+| ahNet threads 4 / 2 / **1** | 6.83 / 4.63 / **3.40** |
+| ahNet threads 1 + workers 5 | **3.26**（= 6.4 ms/手） |
+| ahNet threads 1 + 半宽 conv 8/16/32 | 2.60（弃用：保论文结构） |
+
+- **结论**：小张量 conv 的线程池同步开销主导 ⇒ **`--threads 1 --workers 5`**。
+- 论文全量（6.5B 样本 ≈ 数亿手）按 6.4 ms/手 ⇒ 本地 **~1 个月量级**，远超执行方案的 5 天假设
+  ⇒ **P1-L 的全量规模要在 pilot 爬坡数据出来后重新与用户对齐**（机器是常驻 server，可行但
+  要按天/周计）。
+
+#### (4) pilot 启动（launchd `com.perfecttexas.r63pilot`，11-28 00:20）
+
+- **命令**：`train --ah-net --trinal-clip 3.0 --value-clip --oracle-coef 0.0 --lr 3e-4
+  --league 0.30 --rule-prob 0.05 --random-prob 0.05 --league-auto --champion-prob 0.10
+  --metric-baseline stn2 --metric-h2h-hands 8000 --metric-anchor-hands 4000
+  --eval-every 100 --games 512 --workers 5 --threads 1 --seed 63001`。
+- **规模**：9766 updates × 512 = **5,000,192 手 ≈ 10h**（0.27 upd/s 实测）。
+- **相对论文的已记录偏差**：① 价值头保留开天眼 extra 输入（我们的 critic 优势项，论文无）；
+  ② 动作头用我们的 19 槽连续尺寸带（论文 9 档输出——我们更细，部署接口不变）；
+  ③ 联赛留 5% rule + 5% random 锚（论文纯自对局；防 README #102 的纯自对局塌缩，联赛自动化
+  的 PFSP+champion 承担 K-best 角色）；④ γ=1.0（论文 0.999，≤20 步 GAE 差 <2%，CLI 未暴露）；
+  ⑤ entropy 0.01/epochs 4（论文未给，沿用现配）；⑥ 模型选择 = 配对 H2H vs stn2（论文 ELO 无闭式）。
+- **闸门（预登记不变）**：pilot 的 16k H2H vs stn2 ≥ −20 且三锚点不降 → 过闸进 P1-L；
+  不过 → **因「论文真实规模 ≥ 执行方案假设的 27×」这一前提修正，FAIL 不再自动判死路线 A**，
+  而是把 H2H 爬坡曲线 + 重算的全量天数提交用户重裁（GOAL 停止条件 1：改方向需用户）。
+- **产物**：`~/models/r63_pilot/`（检查点 + best/ + metric_log.csv + seg_*.log）、
+  链条 `~/models/r63_pilot_chain.sh`（幂等续跑 + 连败 5 次自停 + 完成自动出闸门报告
+  `~/models/r63_pilot_gate_report.txt`）。

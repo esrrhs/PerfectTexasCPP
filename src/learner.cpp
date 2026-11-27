@@ -30,6 +30,10 @@ void buildBatch(const std::vector<Transition>& tr, BatchTensors& batch, float ad
     batch.oppLabel = torch::zeros({N}, torch::kFloat32);
     batch.rangeEq = torch::zeros({N}, torch::kFloat32);
     batch.ruleSlot = torch::full({N}, -1, torch::kLong);
+    batch.cardT = torch::empty({N, kCardTensor}, torch::kFloat32);
+    batch.actT = torch::empty({N, kActTensor}, torch::kFloat32);
+    batch.contribMe = torch::zeros({N}, torch::kFloat32);
+    batch.contribOpp = torch::zeros({N}, torch::kFloat32);
 
     float* pNode = batch.node.data_ptr<float>();
     float* pSeq = batch.seq.data_ptr<float>();
@@ -48,6 +52,10 @@ void buildBatch(const std::vector<Transition>& tr, BatchTensors& batch, float ad
     float* pOpp = batch.oppLabel.data_ptr<float>();
     float* pRq = batch.rangeEq.data_ptr<float>();
     int64_t* pRule = batch.ruleSlot.data_ptr<int64_t>();
+    float* pCard = batch.cardT.data_ptr<float>();
+    float* pActT = batch.actT.data_ptr<float>();
+    float* pCme = batch.contribMe.data_ptr<float>();
+    float* pCopp = batch.contribOpp.data_ptr<float>();
 
     int64_t off = 0;
     double sum = 0.0;
@@ -57,6 +65,10 @@ void buildBatch(const std::vector<Transition>& tr, BatchTensors& batch, float ad
         std::copy(t.node.begin(), t.node.end(), pNode + i * kNodeInput);
         std::copy(t.seq.begin(), t.seq.end(), pSeq + i * kSeqInput);
         std::copy(t.extra.begin(), t.extra.end(), pExtra + i * kExtraInput);
+        std::copy(t.cardT.begin(), t.cardT.end(), pCard + i * kCardTensor);
+        std::copy(t.actT.begin(), t.actT.end(), pActT + i * kActTensor);
+        pCme[i] = t.contribMe;
+        pCopp[i] = t.contribOpp;
         if (t.hasTeacher) {
             std::copy(t.teacherQ.begin(), t.teacherQ.end(), pTq + i * kNumActions);
             pTv[i] = 1.0f;
@@ -133,6 +145,10 @@ BatchTensors moveBatchTo(const BatchTensors& b, const torch::Device& dev) {
     mv(d.oppLabel);
     mv(d.rangeEq);
     mv(d.ruleSlot);
+    mv(d.cardT);
+    mv(d.actT);
+    mv(d.contribMe);
+    mv(d.contribOpp);
     return d;
 }
 
@@ -253,6 +269,9 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor advMb = B.adv.index_select(0, mbIdx).to(device);
             torch::Tensor retMb = B.ret.index_select(0, mbIdx).to(device);
             torch::Tensor rangeEqMb = B.rangeEq.index_select(0, mbIdx).to(device);
+            // R63 P0-1：AlphaHoldem 张量与 R63 P0-2 的价值截断界限（一并上设备）。
+            torch::Tensor cardMb = B.cardT.index_select(0, mbIdx).to(device);
+            torch::Tensor actTMb = B.actT.index_select(0, mbIdx).to(device);
 
             // 动作特征按线性表映射到 minibatch 内的样本号
             // 动作特征表是 CPU 的线性映射表：索引必须在 CPU 上算，否则会变成
@@ -274,8 +293,8 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor eqHat;
             torch::Tensor oppHat;
             {
-                auto auxOut =
-                    actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb, rangeEqMb);
+                auto auxOut = actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
+                                                rangeEqMb, cardMb, actTMb);
                 logits = auxOut.logits;
                 eqHat = auxOut.eqHat;
                 oppHat = auxOut.oppHat;
@@ -292,7 +311,17 @@ ppo::Stats Learner::update(BatchTensors& batch) {
 
             torch::Tensor surr1 = ratio * advMb;
             torch::Tensor surr2 = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip) * advMb;
-            torch::Tensor pgLoss = -torch::min(surr1, surr2).mean();
+            torch::Tensor surr = torch::min(surr1, surr2);
+            if (config.trinalDelta1 > 0.0f) {
+                // R63 P0-2 Trinal-Clip（AlphaHoldem, AAAI-22, δ1=3）：负优势样本
+                // 的比值上界放宽到 δ1——大 ratio 的坏动作保留有界负梯度，而不是
+                // 被标准 PPO 的 min 截成零梯度（欠更新）或原始比值（爆梯度）。
+                torch::Tensor neg = advMb < 0;
+                torch::Tensor dual =
+                    torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
+                surr = torch::where(neg, torch::max(surr, dual), surr);
+            }
+            torch::Tensor pgLoss = -surr.mean();
             torch::Tensor entropy =
                 -(probs * torch::nan_to_num(logProbs, 0.0)).sum(1).mean();
             torch::Tensor actorLoss = pgLoss - config.entCoef * entropy;
@@ -408,8 +437,16 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             actorOpt->step();
 
             // ---- critic ----
-            torch::Tensor values = critic->forward(nodeMb, seqMb, extraMb).squeeze(-1);
-            torch::Tensor vLoss = config.vfCoef * 0.5f * (values - retMb).pow(2).mean();
+            torch::Tensor values =
+                critic->forward(nodeMb, seqMb, extraMb, cardMb, actTMb).squeeze(-1);
+            // R63 P0-2：价值目标截断（论文 L^tcv，δ2/δ3 = 双方整手已投入）。
+            torch::Tensor vTarget = retMb;
+            if (config.valueClip) {
+                torch::Tensor cme = B.contribMe.index_select(0, mbIdx).to(device);
+                torch::Tensor copp = B.contribOpp.index_select(0, mbIdx).to(device);
+                vTarget = torch::clamp(retMb, -cme, copp);
+            }
+            torch::Tensor vLoss = config.vfCoef * 0.5f * (values - vTarget).pow(2).mean();
 
             criticOpt->zero_grad();
             vLoss.backward();
@@ -447,7 +484,10 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                 torch::Tensor seqMb = B.seq.index_select(0, mbIdx);
                 torch::Tensor extraMb = B.extra.index_select(0, mbIdx);
                 torch::Tensor retMb = B.ret.index_select(0, mbIdx);
-                torch::Tensor values = critic->forward(nodeMb, seqMb, extraMb).squeeze(-1);
+                torch::Tensor values = critic->forward(nodeMb, seqMb, extraMb,
+                                                       B.cardT.index_select(0, mbIdx),
+                                                       B.actT.index_select(0, mbIdx))
+                                           .squeeze(-1);
                 torch::Tensor vLoss = config.vfCoef * 0.5f * (values - retMb).pow(2).mean();
                 criticOpt->zero_grad();
                 vLoss.backward();
@@ -541,6 +581,9 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             torch::Tensor oldLogpMb = B.oldLogp.index_select(0, mbIdx).to(device);
             torch::Tensor advMb = B.adv.index_select(0, mbIdx).to(device);
             torch::Tensor rangeEqMb = B.rangeEq.index_select(0, mbIdx).to(device);
+            // R63 P0-1：AlphaHoldem 张量（updateActorOnly / 共享 actor 路径）。
+            torch::Tensor cardMb = B.cardT.index_select(0, mbIdx).to(device);
+            torch::Tensor actTMb = B.actT.index_select(0, mbIdx).to(device);
 
             // 动作特征表是 CPU 的线性映射表：索引必须在 CPU 上算，否则会变成
             // "CPU 张量 + MPS 索引" 的混合 dispatch（MPS 后端直接抛异常）。
@@ -560,8 +603,8 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             torch::Tensor eqHat;
             torch::Tensor oppHat;
             {
-                auto auxOut =
-                    actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb, rangeEqMb);
+                auto auxOut = actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
+                                                rangeEqMb, cardMb, actTMb);
                 logits = auxOut.logits;
                 eqHat = auxOut.eqHat;
                 oppHat = auxOut.oppHat;
@@ -578,7 +621,17 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
 
             torch::Tensor surr1 = ratio * advMb;
             torch::Tensor surr2 = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip) * advMb;
-            torch::Tensor pgLoss = -torch::min(surr1, surr2).mean();
+            torch::Tensor surr = torch::min(surr1, surr2);
+            if (config.trinalDelta1 > 0.0f) {
+                // R63 P0-2 Trinal-Clip（AlphaHoldem, AAAI-22, δ1=3）：负优势样本
+                // 的比值上界放宽到 δ1——大 ratio 的坏动作保留有界负梯度，而不是
+                // 被标准 PPO 的 min 截成零梯度（欠更新）或原始比值（爆梯度）。
+                torch::Tensor neg = advMb < 0;
+                torch::Tensor dual =
+                    torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
+                surr = torch::where(neg, torch::max(surr, dual), surr);
+            }
+            torch::Tensor pgLoss = -surr.mean();
             torch::Tensor entropy = -(probs * torch::nan_to_num(logProbs, 0.0)).sum(1).mean();
             torch::Tensor actorLoss = pgLoss - config.entCoef * entropy;
 
@@ -723,13 +776,19 @@ double Learner::updateCriticOnly(BatchTensors& batch, int epochs) {
             const int64_t start = b * mbSize;
             const int64_t end = std::min(start + mbSize, N);
             torch::Tensor mbIdx = perm.slice(0, start, end).to(device);
+            torch::Tensor cardMb = B.cardT.index_select(0, mbIdx).to(device);
+            torch::Tensor actTMb = B.actT.index_select(0, mbIdx).to(device);
             torch::Tensor values =
                 critic->forward(B.node.index_select(0, mbIdx), B.seq.index_select(0, mbIdx),
-                                B.extra.index_select(0, mbIdx))
+                                B.extra.index_select(0, mbIdx), cardMb, actTMb)
                     .squeeze(-1);
             torch::Tensor retMb = B.ret.index_select(0, mbIdx).to(device);
-            torch::Tensor rangeEqMb = B.rangeEq.index_select(0, mbIdx).to(device);
-            torch::Tensor vLoss = config.vfCoef * 0.5f * (values - retMb).pow(2).mean();
+            torch::Tensor vTarget = retMb;
+            if (config.valueClip) {
+                vTarget = torch::clamp(retMb, -B.contribMe.index_select(0, mbIdx).to(device),
+                                       B.contribOpp.index_select(0, mbIdx).to(device));
+            }
+            torch::Tensor vLoss = config.vfCoef * 0.5f * (values - vTarget).pow(2).mean();
             criticOpt->zero_grad();
             vLoss.backward();
             torch::nn::utils::clip_grad_norm_(critic->parameters(), config.criticMaxGradNorm);

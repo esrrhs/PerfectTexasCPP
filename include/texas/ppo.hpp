@@ -53,6 +53,15 @@ struct Config {
     // 规则教师蒸馏系数：把"河牌大池 -> 1.5x"这类由外部范围导出的规则
     // 写进策略（交叉熵），不依赖部署 override。
     float ruleCoef = 0.0f;
+    // R63 P0-2：Trinal-Clip PPO（AlphaHoldem, AAAI-22）。
+    // trinalDelta1 > 0 时启用：负优势样本的比值上界从 1+ε 放宽到 δ1（论文
+    // δ1=3），防止"r 很大 + 负优势"时策略损失无界（大 ratio 的坏动作只被
+    // 轻推下降，不被标准 PPO 的 min 剪成零梯度，也不被放大成爆梯度）。
+    float trinalDelta1 = 0.0f;
+    // R63 P0-2：价值目标截断（论文 L^tcv）。true 时回归目标从 ret 换成
+    // clamp(ret, −contribMe, +contribOpp)：你已经投进去多少，最多亏多少；
+    // 对手投进去多少，你最多赢多少。纯游戏奖励口径下的方差缩减。
+    bool valueClip = false;
 };
 
 struct Stats {

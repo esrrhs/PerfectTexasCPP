@@ -1,6 +1,7 @@
 #include "texas/features.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "texas/strength.hpp"
@@ -19,6 +20,130 @@ float raiseNorm(int n) { return std::min(float(n), kRaiseNorm) / kRaiseNorm; }
 
 void putCard(float* plane, Card c) {
     if (c >= 0 && c < kNumCards) plane[c] = 1.0f;
+}
+
+}  // namespace
+
+// ---- R63 P0-1：AlphaHoldem 稀疏二值张量编码 ----
+// 牌张量：6 通道（底牌/翻牌/转/河/公共/全部）× 4(花色) × 13(点数)。
+// 动作张量：24 通道（街 × 该街最近 6 个动作）× 4 行（p1/p2/和/合法）× 9 档。
+// 全部历史都在里面（论文口径："all the historical information is encoded"）。
+namespace {
+
+constexpr int kActChPerStreet = 6;
+
+// 动作在 9 档列上的落点：fold/check/call 固定；加注按 delta/potBefore
+// 最近邻映射进 {0.5,0.75,1,1.5,2}；全下单列。
+int actOptionOf(MoveKind kind, int delta, int potBefore, bool allin) {
+    if (kind == MK_FOLD) return 0;
+    if (kind == MK_CHECK) return 1;
+    if (kind == MK_CALL) return 2;
+    if (allin) return 8;
+    const double ratio = (potBefore > 0) ? double(delta) / double(potBefore) : 0.0;
+    static constexpr double kCols[5] = {0.5, 0.75, 1.0, 1.5, 2.0};
+    int best = 3;
+    double bestd = 1e30;
+    for (int i = 0; i < 5; ++i) {
+        const double d = std::abs(ratio - kCols[i]);
+        if (d < bestd) {
+            bestd = d;
+            best = 3 + i;
+        }
+    }
+    return best;
+}
+
+void putCardT(float* plane, Card c) {
+    if (c >= 0 && c < kNumCards) {
+        plane[(c % 4) * 13 + (c / 4)] = 1.0f;
+    }
+}
+
+void encodeAhTensors(const HUState& s, Obs& o) {
+    o.cardT.fill(0.0f);
+    o.actT.fill(0.0f);
+    const int me = s.toAct;
+
+    auto planeOf = [&](int ch) { return o.cardT.data() + ch * 52; };
+    for (int i = 0; i < 2; ++i) putCardT(planeOf(0), static_cast<Card>(s.hole[me][i]));
+    // 翻/转/河通道随历史累积（翻牌三张永远在 ch1，转牌在 ch2，河牌在 ch3），
+    // ch4 汇总全部公共牌。
+    for (int i = 0; i < s.boardN && i < 5; ++i) {
+        const Card c = static_cast<Card>(s.board[i]);
+        if (i < 3) {
+            putCardT(planeOf(1), c);
+        } else if (i == 3) {
+            putCardT(planeOf(2), c);
+        } else {
+            putCardT(planeOf(3), c);
+        }
+        putCardT(planeOf(4), c);
+    }
+    // ch5 = 底牌 + 公共牌
+    for (int i = 0; i < 2; ++i) putCardT(planeOf(5), static_cast<Card>(s.hole[me][i]));
+    for (int i = 0; i < s.boardN && i < 5; ++i) putCardT(planeOf(5), static_cast<Card>(s.board[i]));
+
+    // 动作张量：按街分组，每街只留最近 6 个动作。delta（本次投入增量）由
+    // potAfter 差分恢复；prevPot 从翻前盲注后的 150 起累计，跨街自然衔接。
+    struct ActCell {
+        int option = 0;
+        int seat = 0;
+        int street = 0;
+    };
+    ActCell cells[kMaxHist];
+    int nCells = 0;
+    int prevPot = 150;  // 翻前盲注已入池
+    for (int i = 0; i < s.histLen && i < kMaxHist; ++i) {
+        const HistEntry& e = s.hist[i];
+        const int delta = int(e.potAfter) - prevPot;
+        cells[nCells].option =
+            actOptionOf(static_cast<MoveKind>(e.kind), delta, prevPot, e.kind == MK_ALLIN);
+        cells[nCells].seat = e.seat;
+        cells[nCells].street = e.street;
+        ++nCells;
+        prevPot = int(e.potAfter);
+    }
+    // 每街（时间连续）取最后 6 条写入通道，slot 0 = 保留段里最老的。
+    int lo = 0;
+    for (int st = 0; st < 4; ++st) {
+        int hi = lo;
+        while (hi < nCells && cells[hi].street == st) ++hi;
+        const int from = lo + std::max(0, (hi - lo) - kActChPerStreet);
+        int slot = 0;
+        for (int i = from; i < hi; ++i, ++slot) {
+            float* base = o.actT.data() + (st * kActChPerStreet + slot) * 36;
+            base[cells[i].seat * 9 + cells[i].option] = 1.0f;  // p1/p2 行
+            base[2 * 9 + cells[i].option] = 1.0f;              // 两家动作之和
+            base[3 * 9 + cells[i].option] = 1.0f;              // 当时合法
+        }
+        // 本街已用到的通道数（后面写当前合法掩码要找末槽）。
+        if (st == s.street) {
+            LegalMove lms[32];
+            const int nLm = legalMoves(s, lms);
+            const int usedSlots = std::min(hi - from, kActChPerStreet);
+            const int legalSlot = std::min(usedSlots, kActChPerStreet - 1);
+            float* legalRow =
+                o.actT.data() + (st * kActChPerStreet + legalSlot) * 36 + 3 * 9;
+            for (int i = 0; i < nLm; ++i) {
+                const LegalMove& lm = lms[i];
+                int opt = -1;
+                if (lm.mv.kind == MK_FOLD) {
+                    opt = 0;
+                } else if (lm.mv.kind == MK_CHECK) {
+                    opt = 1;
+                } else if (lm.mv.kind == MK_CALL) {
+                    opt = 2;
+                } else if (lm.mv.kind == MK_ALLIN) {
+                    opt = 8;
+                } else {
+                    const int delta = lm.mv.to - int(s.contrib[s.toAct]);
+                    opt = actOptionOf(MK_RAISE, delta, s.pot(), false);
+                }
+                if (opt >= 0) legalRow[opt] = 1.0f;
+            }
+        }
+        lo = hi;
+    }
 }
 
 }  // namespace
@@ -137,6 +262,9 @@ void encodeObservation(const HUState& s, Obs& o, float eqActing) {
     ex[1] = (need > 0) ? float(need) / float(pot + need) : 0.0f;  // 底池赔率
     ex[2] = eq - ex[1];                                          // 跟注的边际
     ex[3] = 1.0f;
+
+    // R63 P0-1：AlphaHoldem 稀疏张量（只多花几次 O(hist) 遍历，旧路径不读）。
+    encodeAhTensors(s, o);
 }
 
 void encodeActionFeature(const HUState& s, const LegalMove& lm,

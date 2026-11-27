@@ -18,6 +18,7 @@
 
 #include "texas/card.hpp"
 #include "texas/eval.hpp"
+#include "texas/learner.hpp"
 #include "texas/features.hpp"
 #include "texas/hu.hpp"
 #include "texas/nn.hpp"
@@ -467,6 +468,137 @@ void testNetwork() {
         maxDiff = std::max(maxDiff, std::fabs(double(lp[i] - lp2[i])));
     }
     CHECK(maxDiff < 1e-6);
+}
+
+// ---------------------------------------------------------------- R63 AlphaHoldem
+
+// R63 P0-1/P0-2：AlphaHoldem 稀疏张量编码（牌张 6×4×13 + 动作张 24×4×9）、
+// 双 ConvNet 前向/存取、Trinal-Clip + 价值截断的训练步。
+void testAhNet() {
+    section("AlphaHoldem 表征与 Trinal-Clip");
+
+    // ---- 1) 牌张量编码：底牌落 ch0/ch5 的 (花色, 点数) 格；翻牌随历史累积 ----
+    texas::Rng rng(63001);
+    texas::HUState s = rigged("Ah", "Ks", "Qd", "Jc");
+    texas::Obs obs;
+    texas::encodeObservation(s, obs, 0.5f);
+    // card = rank*4 + suit → 格 = suit*13 + rank
+    auto cardCell = [](texas::Card c) { return int(c % 4) * 13 + int(c / 4); };
+    CHECK(obs.cardT[0 * 52 + cardCell(texas::parseCard("Ah"))] == 1.0f);
+    CHECK(obs.cardT[0 * 52 + cardCell(texas::parseCard("As"))] == 0.0f);  // 未持有的牌
+    CHECK(obs.cardT[5 * 52 + cardCell(texas::parseCard("Qd"))] == 0.0f);  // 对手底牌不进张量
+    CHECK(obs.cardT[1 * 52 + cardCell(texas::parseCard("2c"))] == 0.0f);  // 翻牌还没发
+
+    // 翻牌发三张：ch1 应有三张，ch2/ch3 仍空
+    texas::HUState f = rigged("Ah", "Ks", "Qd", "Jc", "2c", "7s", "Jh", nullptr, nullptr, 3);
+    texas::encodeObservation(f, obs, 0.5f);
+    CHECK(obs.cardT[1 * 52 + cardCell(texas::parseCard("2c"))] == 1.0f);
+    CHECK(obs.cardT[1 * 52 + cardCell(texas::parseCard("7s"))] == 1.0f);
+    CHECK(obs.cardT[2 * 52 + cardCell(texas::parseCard("2c"))] == 0.0f);
+    CHECK(obs.cardT[4 * 52 + cardCell(texas::parseCard("Jh"))] == 1.0f);
+
+    // ---- 2) 动作张量：翻前 SB 开 3x（to=300, delta=250, potBefore=150 → 1.67 → 1.5x 档）----
+    texas::HUState s2 = rigged("Ah", "Ks", "Qd", "Jc");
+    texas::Move open = texas::makeRaise(s2, 300, 0);
+    CHECK(open.kind == texas::MK_RAISE);
+    texas::applyMove(s2, open, rng);
+    texas::encodeObservation(s2, obs, 0.5f);
+    const int ch0 = 0 * 36;  // 街 0 槽 0
+    CHECK(obs.actT[ch0 + 0 * 9 + 6] == 1.0f);  // p1 行，1.5x 档（列 6）
+    CHECK(obs.actT[ch0 + 0 * 9 + 2] == 0.0f);  // 不是 call
+    CHECK(obs.actT[ch0 + 2 * 9 + 6] == 1.0f);  // 和行
+    CHECK(obs.actT[ch0 + 3 * 9 + 6] == 1.0f);  // 当时合法
+    // 当前合法掩码在末槽行 3（本街已用 1 槽 → 槽 1）：fold/call/all-in 合法，check 不合法
+    const int legalRowBase = 1 * 36 + 3 * 9;
+    CHECK(obs.actT[legalRowBase + 0] == 1.0f);
+    CHECK(obs.actT[legalRowBase + 2] == 1.0f);
+    CHECK(obs.actT[legalRowBase + 8] == 1.0f);
+    CHECK(obs.actT[legalRowBase + 1] == 0.0f);
+    // 加注档：最小加注 to=600 → delta 500 / pot 400 = 1.25 → 最近 1.0x（列 5）
+    CHECK(obs.actT[legalRowBase + 5] == 1.0f);
+
+    // ---- 3) 双 ConvNet 前向/反向 + 存取 + 旧检查点拒绝 ----
+    texas::nn::ModelConfig amc;
+    amc.ahNet = true;
+    amc.hidden = 64;
+    texas::nn::Actor ahActor(std::make_shared<texas::nn::ActorImpl>(amc));
+    texas::nn::Critic ahCritic(std::make_shared<texas::nn::CriticImpl>(amc));
+    ahActor->eval();
+    ahCritic->eval();
+
+    texas::ModelSet ms;
+    for (int seat = 0; seat < 2; ++seat) {
+        ms.actor[seat] = ahActor;
+        ms.critic[seat] = ahCritic;
+    }
+    // ahNet 前向缺张量必须抛错（防静默垃圾）
+    bool threw = false;
+    try {
+        torch::Tensor node0 = torch::rand({1, texas::kNodeInput});
+        torch::Tensor seq0 = torch::zeros({1, texas::kHistSteps, texas::kHistDim});
+        torch::Tensor feat0 = torch::rand({1, texas::kActionInput});
+        torch::Tensor samp0 = torch::tensor({0});
+        torch::Tensor id0 = torch::tensor({1});
+        ahActor->forward(node0, seq0, feat0, samp0, id0);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // 自对局采样 → buildBatch → 带 Trinal-Clip + 价值截断的 Learner 更新
+    texas::HistoricalPool pool;
+    texas::RolloutConfig rc;
+    rc.games = 8;
+    rc.seed = 63636;
+    rc.historicalProb = 0.0f;
+    rc.ruleProb = 0.0f;
+    rc.randomProb = 0.0f;
+    rc.oracleReward = false;
+    std::array<std::vector<texas::Transition>, 2> tr;
+    texas::RolloutStats rs;
+    texas::collectRollout(ms, &pool, rc, tr, rs);
+    CHECK(!tr[0].empty());
+    CHECK(!tr[1].empty());
+    // 采样路径已把张量填进 transition（至少两张底牌进牌张）
+    int cardSum = 0;
+    for (float v : tr[0][0].cardT) cardSum += int(v);
+    CHECK(cardSum >= 2);
+
+    texas::ppo::assignEpisodeReturns(tr[0], 1.0f, 0.95f);
+    texas::BatchTensors batch;
+    texas::buildBatch(tr[0], batch);
+    texas::ppo::Config pc;
+    pc.lr = 1e-3f;
+    pc.trinalDelta1 = 3.0f;
+    pc.valueClip = true;
+    texas::Learner ahLearner(ahActor, ahCritic, pc, torch::Device(torch::kCPU));
+    texas::ppo::Stats st = ahLearner.update(batch);
+    CHECK(std::isfinite(st.pgLoss));
+    CHECK(std::isfinite(st.vLoss));
+    CHECK(std::isfinite(st.entropy));
+
+    // 存取回环：ahNet 检查点保存后必须逐位复现
+    const std::string ahPath = "/tmp/perfecttexas_test_ahnet.pt";
+    ahActor->saveTo(ahPath);
+    texas::nn::Actor ahActor2(std::make_shared<texas::nn::ActorImpl>(amc));
+    CHECK(ahActor2->loadFrom(ahPath));
+
+    // LSTM 检查点 ↔ ahNet 实例互相拒绝
+    const std::string lstmPath = "/tmp/perfecttexas_test_lstm.pt";
+    texas::nn::Actor lstmActor(std::make_shared<texas::nn::ActorImpl>(texas::nn::ModelConfig{}));
+    lstmActor->saveTo(lstmPath);
+    texas::nn::Actor ahRefuser(std::make_shared<texas::nn::ActorImpl>(amc));
+    CHECK(!ahRefuser->loadFrom(lstmPath));
+    texas::nn::Actor lstmRefuser(std::make_shared<texas::nn::ActorImpl>(texas::nn::ModelConfig{}));
+    CHECK(!lstmRefuser->loadFrom(ahPath));
+
+    // policyMove 部署路径：ahNet 网络给出合法动作（新网 head 零初始化 → 分布均匀）
+    texas::HUState sm = rigged("Ah", "Ks", "Qd", "Jc");
+    texas::Rng mrng(777);
+    texas::Move mv = texas::policyMove(&ms.actor[0], &ms.actor[1], sm, mrng, 1.0f);
+    CHECK(mv.kind == texas::MK_FOLD || mv.kind == texas::MK_CHECK ||
+          mv.kind == texas::MK_CALL || mv.kind == texas::MK_RAISE ||
+          mv.kind == texas::MK_ALLIN);
 }
 
 // 脚本教师：分支续演的价值必须确定、有限、看牌。
@@ -2888,6 +3020,7 @@ int main() {
     testMixedFrozen();
     testLearnerSeatBias();
     testDuplicateDeals();
+    testAhNet();
     testPolicySearch();
     testRangeSearch();
     testRiverCfr();

@@ -25,6 +25,12 @@ struct Transition {
     std::array<float, kNodeInput> node{};
     std::array<float, kSeqInput> seq{};
     std::array<float, kExtraInput> extra{};
+    // R63 P0-1/P0-2：AlphaHoldem 表征张量（--ah-net 时进双 ConvNet）与价值
+    // 截断用的双方整手已投入（起始筹码单位）。旧路径不读，零初始化不影响。
+    std::array<float, kCardTensor> cardT{};
+    std::array<float, kActTensor> actT{};
+    float contribMe = 0.0f;   // 行动者整手已投入 / kStartingStack
+    float contribOpp = 0.0f;  // 对手整手已投入 / kStartingStack
     std::vector<ActionOption> actions;  // 本节点的全部合法动作
     int action = -1;                    // 采样到的 slot
     int gameId = -1;

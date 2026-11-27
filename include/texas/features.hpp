@@ -34,10 +34,31 @@ constexpr int kHistDim = 12;
 constexpr int kSeqInput = kHistSteps * kHistDim;                 // 144
 constexpr int kActionInput = 16;
 
+// ---- R63 P0-1：AlphaHoldem（AAAI-22）状态表征 ----
+// 论文（AAAI-22 pp.4689-4697，注意不是 arXiv:2205.04381）的有效状态是两个
+// 稀疏二值张量，全部历史信息都编码在内（无 LSTM / 无自编码器）：
+//
+//   牌张量  6 通道 × 4 × 13（行=花色，列=点数）
+//     ch0 行动者的两张底牌（叠在同一通道）
+//     ch1 三张翻牌  ch2 转牌  ch3 河牌
+//     ch4 全部公共牌  ch5 底牌+公共牌
+//   动作张量 24 通道 × 4 × 9
+//     通道 = 街(4) × 该街最近 6 个动作槽（超出 6 个只留最近 6 个）
+//     行 = p1 动作 one-hot / p2 动作 one-hot / 两家动作之和 / 合法动作掩码
+//     列 = 论文的 9 档下注选项：fold, check, call, 0.5×, 0.75×, 1×, 1.5×,
+//          2× 池, all-in（我们的加注带按 delta/pot 最近邻映射进 3..7 列）
+constexpr int kCardTensor = 6 * 4 * 13;   // 312
+constexpr int kActTensor = 24 * 4 * 9;    // 864
+constexpr int kActOptions = 9;            // 论文的下注选项档数
+
 struct Obs {
     std::array<float, kNodeInput> node{};
     std::array<float, kExtraInput> extra{};
     std::array<float, kSeqInput> seq{};
+    // AlphaHoldem 表征（--ah-net 时喂给双 ConvNet；旧路径不读，填 0 也不影响）。
+    // 布局：cardT = [ch*52 + suit*13 + rank]；actT = [ch*36 + row*9 + option]。
+    std::array<float, kCardTensor> cardT{};
+    std::array<float, kActTensor> actT{};
     float equityPerfect = 0.0f;  // 开天眼胜率，稠密奖励与统计复用
 };
 

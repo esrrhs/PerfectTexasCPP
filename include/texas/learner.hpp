@@ -33,6 +33,13 @@ struct BatchTensors {
     torch::Tensor oppLabel;    // [B] 对手当前牌力百分位（对手建模头标签）
     torch::Tensor rangeEq;     // [B] 动作条件化的 vs-range 胜率（rollout 组合级计算）
     torch::Tensor ruleSlot;    // [B] 规则教师目标槽位，-1 = 无
+    // R63 P0-1/P0-2：AlphaHoldem 表征张量（[B, kCardTensor]/[B, kActTensor]，前向时
+    // reshape 成 [B,6,4,13]/[B,24,4,9]）与价值截断界限（论文 δ2/δ3：双方整手已投入，
+    // 起始筹码单位）。
+    torch::Tensor cardT;
+    torch::Tensor actT;
+    torch::Tensor contribMe;   // [B] 行动者整手已投入 / kStartingStack（= −δ2）
+    torch::Tensor contribOpp;  // [B] 对手整手已投入 / kStartingStack（= +δ3）
 };
 
 // 把若干条 transition 流拼成一批张量。isTerminal 的样本照常参与训练。

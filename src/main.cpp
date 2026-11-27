@@ -543,6 +543,34 @@ int cmdTrain(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R63 P0-1：AlphaHoldem 双 ConvNet 表征（取代 LSTM 序列支路）。
+    mc.ahNet = hasFlag(argc, argv, "--ah-net");
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
+    // 兼容性守卫：ahNet 换掉了序列编码，未适配的旧路径一律显式拒绝，
+    // 不允许静默喂零张量（那会变成不可诊断的垃圾策略）。
+    if (mc.ahNet && !resumeDir.empty() &&
+        std::filesystem::exists(resumeDir + "/actor0.pt")) {
+        std::printf("!! --ah-net 从零训练，不能 --resume 旧 LSTM 检查点\n");
+        return 1;
+    }
+    if (mc.ahNet && sharedActor) {
+        std::printf("!! --ah-net 暂不支持 --shared-actor\n");
+        return 1;
+    }
+    if (mc.ahNet) {
+        if (argDouble(argc, argv, "--teacher-coef", 0.0) > 0.0 ||
+            argInt(argc, argv, "--teacher-replay", 0) > 0 ||
+            argInt(argc, argv, "--critic-replay", 0) > 0 ||
+            argDouble(argc, argv, "--range-eq", 0.0) > 0 ||
+            argDouble(argc, argv, "--search-opp-prob", 0.0) > 0 ||
+            argDouble(argc, argv, "--expert-prob", 0.0) > 0 ||
+            argInt(argc, argv, "--range-search", 0) > 0) {
+            std::printf("!! --ah-net 与 teacher/rangeEq/search 系旧路径不兼容（表征已换）\n");
+            return 1;
+        }
+    }
 
     texas::ModelSet models;
     for (int s = 0; s < 2; ++s) {
@@ -654,6 +682,9 @@ int cmdTrain(int argc, char** argv) {
     pcfg.anchorCoef = static_cast<float>(argDouble(argc, argv, "--anchor-coef", 0.0));
     pcfg.anchorMaxPot = static_cast<float>(argDouble(argc, argv, "--anchor-max-pot", 1500.0));
     pcfg.ruleCoef = static_cast<float>(argDouble(argc, argv, "--river-rule-coef", 0.0));
+    // R63 P0-2：Trinal-Clip PPO（δ1）与价值目标截断（论文 L^tcv）。
+    pcfg.trinalDelta1 = static_cast<float>(argDouble(argc, argv, "--trinal-clip", 0.0));
+    pcfg.valueClip = hasFlag(argc, argv, "--value-clip");
     // R17：坏弃直接监督复用 ruleSlot 的 CE 项（见 rollout.cpp），系数相加。
     const float foldAuxCoef = static_cast<float>(argDouble(argc, argv, "--fold-aux-coef", 0.0));
     pcfg.ruleCoef += foldAuxCoef;
@@ -1459,9 +1490,11 @@ int cmdEval(int argc, char** argv) {
     const int policySearch = argInt(argc, argv, "--policy-search", 0);
 
     // 网络尺寸必须与检查点一致；评估大网络时要显式传 --hidden/--lstm。
+    // ahNet 检查点（R63 AlphaHoldem 表征）评估时要显式传 --ah-net。
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::Actor actors[2];
     texas::nn::Critic critics[2];
     for (int s = 0; s < 2; ++s) {
@@ -1574,13 +1607,16 @@ int cmdMatch(int argc, char** argv) {
     }
 
     // 两边可以是不同尺寸的网络（大网络 vs 旧检查点）：--hidden/--lstm 给 A，
-    // --b-hidden/--b-lstm 给 B，未显式给时沿用 A 的尺寸。
+    // --b-hidden/--b-lstm 给 B，未显式给时沿用 A 的尺寸。A 侧 --ah-net 开
+    // AlphaHoldem 表征（B 侧默认沿用 A；--b-ah-net 显式覆盖）。
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::ModelConfig mcB = mc;
     mcB.hidden = argInt(argc, argv, "--b-hidden", static_cast<int>(mc.hidden));
     mcB.lstmHidden = argInt(argc, argv, "--b-lstm", static_cast<int>(mc.lstmHidden));
+    mcB.ahNet = hasFlag(argc, argv, "--b-ah-net") || mc.ahNet;
     texas::nn::Actor a[2], b[2];
     texas::nn::Critic ca[2], cb[2];
     for (int s = 0; s < 2; ++s) {
@@ -5075,6 +5111,7 @@ int cmdSlumbot(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::Actor actors[2];
     for (int s = 0; s < 2; ++s) {
         actors[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));

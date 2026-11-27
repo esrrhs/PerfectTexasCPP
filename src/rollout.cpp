@@ -270,7 +270,8 @@ float continuationPayoff(const HUState& s, int seat, const Move& first, int styl
 
 void writeTensors(const std::vector<Transition>& tmp, torch::Tensor& nodeT, torch::Tensor& seqT,
                   torch::Tensor& extraT, torch::Tensor& actFeatT, torch::Tensor& actSampleT,
-                  torch::Tensor& actIdT, torch::Tensor& rangeEqT, bool withExtra) {
+                  torch::Tensor& actIdT, torch::Tensor& rangeEqT, bool withExtra,
+                  torch::Tensor& cardT, torch::Tensor& actT) {
     const int64_t B = static_cast<int64_t>(tmp.size());
     const size_t L = totalOptions(tmp);
     nodeT = torch::empty({B, kNodeInput}, torch::kFloat32);
@@ -280,6 +281,8 @@ void writeTensors(const std::vector<Transition>& tmp, torch::Tensor& nodeT, torc
     actSampleT = torch::empty({static_cast<int64_t>(L)}, torch::kLong);
     actIdT = torch::empty({static_cast<int64_t>(L)}, torch::kLong);
     rangeEqT = torch::empty({B}, torch::kFloat32);
+    cardT = torch::empty({B, kCardTensor}, torch::kFloat32);
+    actT = torch::empty({B, kActTensor}, torch::kFloat32);
 
     float* pNode = nodeT.data_ptr<float>();
     float* pSeq = seqT.data_ptr<float>();
@@ -288,12 +291,16 @@ void writeTensors(const std::vector<Transition>& tmp, torch::Tensor& nodeT, torc
     int64_t* pSample = actSampleT.data_ptr<int64_t>();
     int64_t* pId = actIdT.data_ptr<int64_t>();
     float* pRng = rangeEqT.data_ptr<float>();
+    float* pCard = cardT.data_ptr<float>();
+    float* pAct = actT.data_ptr<float>();
 
     int64_t off = 0;
     for (int64_t i = 0; i < B; ++i) {
         const Transition& t = tmp[static_cast<size_t>(i)];
         std::copy(t.node.begin(), t.node.end(), pNode + i * kNodeInput);
         std::copy(t.seq.begin(), t.seq.end(), pSeq + i * kSeqInput);
+        std::copy(t.cardT.begin(), t.cardT.end(), pCard + i * kCardTensor);
+        std::copy(t.actT.begin(), t.actT.end(), pAct + i * kActTensor);
         if (withExtra) {
             std::copy(t.extra.begin(), t.extra.end(), pExtra + i * kExtraInput);
         }
@@ -545,15 +552,17 @@ static bool rangeWeightsForImpl(const HUState& now, int heroSeat, const RangeObs
         encodeObservation(st, obs, 0.5f);
         Transition& t = tmp[static_cast<size_t>(m)];
         t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
         t.seq = obs.seq;
         t.actions = opts;
         t.rangeEq = 0.5f;
     }
 
     torch::NoGradGuard ng;
-    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
-    torch::Tensor logits = (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT);
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
+    torch::Tensor logits = (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT);
     const float* lp = logits.data_ptr<float>();
     std::vector<double> w(static_cast<size_t>(M), 0.0);
     double wsum = 0.0;
@@ -634,14 +643,16 @@ float rangeEquityFor(const HUState& now, int heroSeat, const RangeObs& last,
         encodeObservation(st, obs, 0.5f);
         Transition& t = tmp[static_cast<size_t>(m)];
         t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
         t.seq = obs.seq;
         t.actions = opts;
         t.rangeEq = 0.5f;
     }
 
     torch::NoGradGuard ng;
-    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
     std::vector<double> w(static_cast<size_t>(M), 0.0);
     double wsum = 0.0;
     if (gEmpiricalRange) {
@@ -663,7 +674,7 @@ float rangeEquityFor(const HUState& now, int heroSeat, const RangeObs& last,
         }
     } else {
         torch::Tensor logits = (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                    rangeEqT);
+                                                    rangeEqT, cardT, actT);
         const float* lp = logits.data_ptr<float>();
         for (int m = 0; m < M; ++m) {
             float probs[kNumActions];
@@ -764,6 +775,8 @@ void policyProbs(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, flo
     std::vector<Transition> tmp(1);
     Transition& t = tmp[0];
     t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
     t.seq = obs.seq;
     t.extra = obs.extra;
     t.rangeEq = rangeEq;
@@ -776,10 +789,10 @@ void policyProbs(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, flo
         encodeActionFeature(s, lm[k], a.feat);
     }
 
-    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
     torch::Tensor logits = (*actors[seat])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                    rangeEqT);
+                                                    rangeEqT, cardT, actT);
     float probs[kNumActions];
     maskedSoftmaxTemp(logits.data_ptr<float>(), kNumActions, temp, probs);
     for (int k = 0; k < n; ++k) {
@@ -803,6 +816,8 @@ Move policyMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, Rng&
     std::vector<Transition> tmp(1);
     Transition& t = tmp[0];
     t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
     t.seq = obs.seq;
     t.extra = obs.extra;
     t.rangeEq = rangeEq;
@@ -815,10 +830,10 @@ Move policyMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, Rng&
         encodeActionFeature(s, lm[k], a.feat);
     }
 
-    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
     torch::Tensor logits = (*actors[seat])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                    rangeEqT);
+                                                    rangeEqT, cardT, actT);
     float probs[kNumActions];
     maskedSoftmaxTemp(logits.data_ptr<float>(), kNumActions, temp, probs);
     auto [slot, logp] = sampleFromProbs(probs, t.actions, rng);
@@ -888,16 +903,18 @@ std::vector<float> riverRangeFor(const HUState& now, int targetSeat, const Range
         encodeObservation(st, obs, 0.5f);
         Transition& t = tmp[static_cast<size_t>(m)];
         t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
         t.seq = obs.seq;
         t.actions = opts;
         t.rangeEq = 0.5f;
     }
 
     torch::NoGradGuard ng;
-    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
     torch::Tensor logits = (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                             rangeEqT);
+                                             rangeEqT, cardT, actT);
     const float* lp = logits.data_ptr<float>();
     for (int m = 0; m < M; ++m) {
         float probs[kNumActions];
@@ -956,16 +973,18 @@ std::vector<float> turnRangeFor(const HUState& now, int targetSeat, const RangeO
         encodeObservation(st, obs, 0.5f);
         Transition& t = tmp[static_cast<size_t>(m)];
         t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
         t.seq = obs.seq;
         t.actions = opts;
         t.rangeEq = 0.5f;
     }
 
     torch::NoGradGuard ng;
-    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+    torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+    writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
     torch::Tensor logits = (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                             rangeEqT);
+                                             rangeEqT, cardT, actT);
     const float* lp = logits.data_ptr<float>();
     for (int m = 0; m < M; ++m) {
         float probs[kNumActions];
@@ -1140,6 +1159,8 @@ void advanceLeaves(std::vector<Leaf>& live, const nn::Actor* const* actors, int 
             Obs obs;
             encodeObservation(L.st, obs, eq);
             t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
             t.seq = obs.seq;
             t.extra = obs.extra;
             LegalMove lm[kNumActions];
@@ -1155,10 +1176,10 @@ void advanceLeaves(std::vector<Leaf>& live, const nn::Actor* const* actors, int 
             t.gameId = static_cast<int>(j);
         }
 
-        torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-        writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+        torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+        writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
         torch::Tensor logits = (*actors[act])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                       rangeEqT);
+                                                       rangeEqT, cardT, actT);
         const float* pLogits = logits.data_ptr<float>();
 
         for (size_t j = 0; j < idx.size(); ++j) {
@@ -1264,14 +1285,16 @@ Move policySearchMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s
                 encodeObservation(st, obs, 0.5f);
                 Transition& t = tmp[static_cast<size_t>(k)];
                 t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
                 t.seq = obs.seq;
                 t.actions = opts;
                 t.rangeEq = 0.5f;
             }
-            torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
-            writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false);
+            torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
+            writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
             torch::Tensor logits =
-                (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT);
+                (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT);
             const float* lp = logits.data_ptr<float>();
             double wsum = 0.0;
             for (int k = 0; k < M; ++k) {
@@ -2847,6 +2870,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             Obs obs;
             encodeObservation(g.st, obs, eq);
             t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
             t.seq = obs.seq;
             // extra 只喂 critic。关掉 criticOracleExtra 时留零，让价值网只能
             // 用 actor 也看得到的节点特征（信息集上的 V）。
@@ -2864,6 +2889,11 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 }
                 t.oppPct = handStrength(oh, bd, int(g.st.boardN));
             }
+
+            // R63 P0-2：价值截断界限（论文 δ2/δ3 = 双方整手已投入，起始筹码单位）。
+            // 只在训练路径填（评估路径不需要）。
+            t.contribMe = float(g.st.total[seat]) / float(kStartingStack);
+            t.contribOpp = float(g.st.total[1 - seat]) / float(kStartingStack);
 
             // 范围胜率特征：组合级计算（采样对手底牌 + 对手动作似然重加权
             // + 我方摊牌胜率），网络从标量特征学不出来。似然前向喂中性 0.5。
@@ -2920,11 +2950,12 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             }
         }
 
-        torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
+        torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
         writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT,
-                     critic != nullptr);
+                     critic != nullptr, cardT, actT);
 
-        torch::Tensor logits = actor->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT);
+        torch::Tensor logits = actor->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT,
+                                              cardT, actT);
         const float* pLogits = logits.data_ptr<float>();
         // 动作级集成：额外成员各跑一遍前向。它们看到的是同一个节点、同一批
         // 合法动作，所以概率可以在槽位上直接平均。
@@ -2935,13 +2966,13 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 const nn::Actor* extra = cfg.ensembleExtra[seat][e];
                 if (extra == nullptr) continue;
                 ensLogits.push_back(
-                    (*extra)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT));
+                    (*extra)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT));
             }
         }
         torch::Tensor values;
         const float* pValues = nullptr;
         if (critic) {
-            values = (*critic)->forward(nodeT, seqT, extraT).squeeze(-1);
+            values = (*critic)->forward(nodeT, seqT, extraT, cardT, actT).squeeze(-1);
             pValues = values.data_ptr<float>();
         }
 
@@ -3422,6 +3453,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 encodeObservation(st, obs, 0.5f);
                 Transition t;
                 t.node = obs.node;
+        t.cardT = obs.cardT;
+        t.actT = obs.actT;
                 t.seq = obs.seq;
                 t.actions = opts;
                 t.rangeEq = 0.5f;
@@ -3438,11 +3471,11 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             gtmp.reserve(group.size());
             for (int m : group) gtmp.push_back(tmp[static_cast<size_t>(m)]);
             torch::NoGradGuard ng;
-            torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT;
+            torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
             writeTensors(gtmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT,
-                         false);
-            torch::Tensor logits =
-                (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT);
+                         false, cardT, actT);
+            torch::Tensor logits = (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
+                                                     rangeEqT, cardT, actT);
             const float* lp = logits.data_ptr<float>();
             for (size_t k = 0; k < group.size(); ++k) {
                 const int m = group[k];
