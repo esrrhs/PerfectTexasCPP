@@ -1,11 +1,11 @@
 #!/bin/zsh
 # R63 P1-L 链条（原 P0 pilot 链条扩展）— 2026-11-28
 #
-# P1-L：从 P0 pilot 检查点续训到 100M 手（195313 updates × 512，含已完成 9766）。
+# P1-L：从 P0 pilot 检查点续训到 200M 手（390625 updates × 512，用户 11-28 扩容）。
 # 配方不变：双 ConvNet（--ah-net）+ Trinal-Clip PPO（δ1=3）+ 价值截断 + 纯游戏奖励
 #        + 联赛自动化（PFSP + champion）+ metric（H2H vs stn2 + 三锚点）。
 # 用户裁决（11-28，对预登记 fallback 的授权延续）：pilot 闸门 solid FAIL 但曲线存活
-#        → 升 P1-L 100M 手（~3.2 天 @ 实测 2.76 ms/手）。
+#        → 升 P1-L（用户 11-28 扩容至 200M 手，~6.4 天 @ 实测 2.76 ms/手）。
 #
 # 随跑闸门（预登记）：metric_log 最近 30 个 h2h 读数均值 < −20 筹码/手 → 自动停链条。
 # 其余判读在完成/中检时人工做（solid 斜率、rule/random）。
@@ -23,7 +23,7 @@ STOP_FLAG="$HOME/models/.r63_pilot.STOP"
 FAILS_FILE="$HOME/models/.r63_pilot.fails"
 GATE_LOG="$HOME/models/r63_pilot_gate_report.txt"
 BASELINE=/Users/mingming/models/stn2
-TARGET_UPDATES=195313   # = 100,000,256 手（含 pilot 已跑 9766）
+TARGET_UPDATES=390625   # = 200,000,000 手（用户 11-28 扩容：100M → 200M）
 
 [ -f "$STOP_FLAG" ] && exit 0
 [ -f "$DONE_FLAG" ] && exit 0
