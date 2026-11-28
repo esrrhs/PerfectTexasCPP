@@ -49,11 +49,14 @@ if [ -f "$OUT/metric_log.csv" ]; then
   fi
 fi
 
-# ---- 进度 ----
-u=$(grep -hE "^ +[0-9]+ +512 " "$OUT"/seg_*.log 2>/dev/null | tail -1 | awk '{print $1}')
-u=${u:-0}
+# ---- 进度：全局 update = metric_log 末行（train 以 --update-offset 写全局编号）----
+# 历史教训：重启后 train 本地计数器从 1 重数，多段运行在 metric_log/seg 里互相
+# 冲突，进度解析失真（11-28 实测错报 3% vs 真实 7.5%）。现以全局编号为准。
+INITIAL_OFFSET=28966   # 本次切换时磁盘检查点的全局编号（22,566 + 6,400）
+u=$(tail -1 "$OUT/metric_log.csv" 2>/dev/null | awk -F, '$1 ~ /^[0-9]+$/ {print $1}')
+if [ -z "$u" ]; then u=$INITIAL_OFFSET; fi
 remaining=$((TARGET_UPDATES - u))
-echo "=== R63 P1-L 链条重入 $(date) PID=$$ | 已完成 $u/$TARGET_UPDATES ===" >> "$LOG"
+echo "=== R63 P1-L 链条重入 $(date) PID=$$ | 全局 $u/$TARGET_UPDATES ===" >> "$LOG"
 
 if [ "$remaining" -le 0 ]; then
   {
@@ -91,10 +94,11 @@ echo "续跑：剩余 $remaining updates → $seg" >> "$LOG"
   --league 0.30 --rule-prob 0.05 --random-prob 0.05 \
   --league-auto --league-rr-hands 500 --league-window 8 --champion-prob 0.10 \
   --metric-baseline "$BASELINE" --metric-h2h-hands 8000 --metric-anchor-hands 4000 \
+  --update-offset "$u" \
   --eval-every 200 --eval-games 512 > "$seg" 2>&1
 rc=$?
 
-if [ "$rc" -eq 0 ] && grep -qE "^ +[0-9]+ +512 " "$seg"; then
+if [ "$rc" -eq 0 ] && grep -qE "^ +[0-9]+ +512 " "$seg"; then  # 段内有 update 行
   echo > "$FAILS_FILE"
   echo "段完成 rc=0 $(date)" >> "$LOG"
 else

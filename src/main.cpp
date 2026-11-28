@@ -1111,15 +1111,21 @@ int cmdTrain(int argc, char** argv) {
     };
 
     const auto t0 = std::chrono::steady_clock::now();
-    for (int u = 1; u <= updates; ++u) {
+    // R63 P1：续跑时传入全局 update 偏移（链条从 metric_log 末行推导），日志/
+    // metric_log/best/Snapshot 用全局编号——否则每次重启计数器从 1 重数，
+    // metric_log 里多段运行的行号互相冲突，进度解析和随跑闸门都会失真。
+    // 退火类进度（教师/熵）仍用本地计数 lu。
+    const int updateOffset = argInt(argc, argv, "--update-offset", 0);
+    for (int u = updateOffset + 1; u <= updateOffset + updates; ++u) {
+        const int lu = u - updateOffset;  // 本地 update（1..updates）
         rcfg.seed = static_cast<uint64_t>(seed) * 1000003ULL + static_cast<uint64_t>(u);
         // 教师退火：前 teacherDecay 轮线性降到 0，之后纯自对局 PPO 接管。
         if (teacherDecay > 0) {
-            const float scale = std::max(0.0f, 1.0f - float(u - 1) / float(teacherDecay));
+            const float scale = std::max(0.0f, 1.0f - float(lu - 1) / float(teacherDecay));
             for (int s = 0; s < 2; ++s) learners[s]->config.teacherCoef = teacherCoef0 * scale;
         }
         if (entropyFinal != entropy0) {
-            const float f = (updates > 1) ? float(u - 1) / float(updates - 1) : 1.0f;
+            const float f = (updates > 1) ? float(lu - 1) / float(updates - 1) : 1.0f;
             for (int s = 0; s < 2; ++s) {
                 learners[s]->config.entCoef = entropy0 + (entropyFinal - entropy0) * f;
             }
@@ -1324,7 +1330,7 @@ int cmdTrain(int argc, char** argv) {
             " val %.3f±%.3f c%.2f tea %.2f/%.2f/%.2f rce %.2f cr %.3f aux %.4f/%.3f %.2f/%.2f"
             " opp %.4f/%.3f %.2f/%.2f fax %lld/%lld/%lld\n",
             u, stats.games, winPct, sdPct, jamPct, foldPct, pg / 2, vl / 2, ent / 2, kl / 2,
-            double(u) / secs, retMean / 2, retStd / 2, valMean / 2, valStd / 2, valCorr / 2,
+            double(lu) / secs, retMean / 2, retStd / 2, valMean / 2, valStd / 2, valCorr / 2,
             tea / 2, teaH / 2, teaM / 2, rtea / 2, rcrit / 2,
             auxMse / 2, auxMae / 2, auxPred / 2, auxLab / 2,
             oppMse / 2, oppMae / 2, oppPred / 2, oppLab / 2, stats.badFoldTargets,
