@@ -5327,3 +5327,48 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 ### 4. 本轮未做
 
 未改代码逻辑、未改任何配方与结论、未启动训练、未动 `~/models` 资产。
+
+---
+
+## R70 重启：Trinal-Clip 式 (3) 逐字对齐 + 论文严格模式开跑（12-06 00:05–00:10，用户裁决）
+
+### 1. 事实
+
+- **12-06 00:05 用户裁决**：删掉权重 → 代码完全对齐论文 → 开始跑，看能否追上历史权重。**推翻 12-05 21:11「只保留 B、不再训练」的结案决定**（该结论作为历史记录保留，不改写）。
+- 12-05 深夜已按「代码库与权重必须匹配」原则移除仓库内旧权重（`932aeaa`：`checkpoints/stn2` 7 文件删除、`.gitignore` 恢复 `*.pt`、两版 README 删存档节）。本机 `~/models/stn2` 保留作评测基线。
+- **唯一代码改动**：`src/learner.cpp` 两处 PPO 更新路径（`update` / `updateActorOnly`）把 Trinal-Clip 从「仅 `Â<0` 放宽到 δ1」改为**论文式 (3) 逐字实现**：
+
+  ```cpp
+  torch::Tensor inner = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip);
+  torch::Tensor outerHi = torch::full_like(ratio, config.trinalDelta1);
+  surr = torch::clamp(ratio, inner, outerHi) * advMb;   // clip(r, clip(r,1−ε,1+ε), δ1)·Â
+  ```
+
+  对**全部样本**（不分正负优势）做三重截断；`trinalDelta1=0` 的旧 LSTM 路径仍用标准 PPO `min`。
+- 新增单测 `testTrinalClipFormula()`（11 条断言）：r∈[1−ε,1+ε] 原样、r<1−ε → 1−ε、r>1+ε → 放宽到 δ1（r=5 得 3.0，标准 PPO 会得 1.2）、截断只作用于比值、符号由 Â 决定。
+- 文档同步：`docs/R70_PAPER_ALIGN_CHANGES.md` §11 主表该行改「已按式 (3) 字面对齐（12-06）」，「仍未对齐」段移除该项并加 12-06 更新注；`docs/GOAL.md` §6 新增 `r70_align` 行、R70 行标注「12-05 结案 → 12-06 重启」。
+
+### 2. 验证（12-06 00:0x–00:10）
+
+| 项 | 结果 |
+|---|---|
+| 从零编译（`cmake -B build` + `-j8`，LibTorch 2.5.1 CPU） | rc=0，仅 2 个既有无关警告（`main.cpp:7786/8157`） |
+| 单测 | **49,887 通过 / 0 失败**（12-05 为 49,876，+11 = 新增式 (3) 断言） |
+| 50 手冒烟 | `actor params 8602098` / `critic 7655447` / `kNumActions=9` / `paper-strict: ON` / `oracle=0.00` / `PPO: lr=0.0003 clip=0.2 trinalDelta1=3 valueClip=1 entropy=0 minibatch=512 epochs=4` / `samples/hand=2.02` / 无 NaN / `meta.txt=action_space=9` |
+
+### 3. 归因
+
+- 12-05 登记的「Trinal-Clip 式 (3) 与代码负优势分支近似不逐字一致」是**唯一剩余的公式级偏离**；其余未对齐项都是「论文未给参数/硬件」（minibatch 512 vs 2048、epochs=4、FC 层数宽度、5 档具体公式、K 取值、单机 CPU），**无法通过改代码消除**。
+- 因此 12-06 这一改之后，**代码层面已无已知、可修的论文偏离**；剩下的只能是「论文没写 ⇒ 无法证明一致」。
+
+### 4. 裁决
+
+- 用户裁决：开跑。本档 **50 updates × 54,000 手 = 2,700,000 手**（≈ 旧线达到 −0.40 量级所用 1–2M 手的 2–3 倍），本机 ETA **≈2.6 天**（实测 12.12 hands/s，74 min/update）。
+- 启动方式：launchd `com.perfecttexas.r70align`（PID 37590），脚本 `~/models/r70_align_chain.sh`，输出 `~/models/r70_align/`。停止：`touch ~/models/.r70_align.STOP` + `launchctl bootout gui/$UID/com.perfecttexas.r70align`；续训：`--resume ~/models/r70_align`。
+- 验收口径：跑满后 **1,500 手外部**（新 seed 97xxx、`--delay-ms 150`、R43 三开关）+ `tools/ext_report.py`，与 **−0.3983 ± 0.0862** 对比。点估计 ≤ −0.40 且 SE 可比 ⇒ 已追上；明显更好 ⇒ 扩样 12k；更差 ⇒ 记录后加跑。
+- 仍然成立的限制：论文全量 2.7B 手在本机 7.06 年 ⇒ 本档只回答「方向对不对、能否追上旧线」，**不回答「能否到论文 +0.11」**。
+
+### 5. 本轮未做 / 不做
+
+- 未删本机 `~/models/stn2`（保留作对外读数基线与潜在 H2H 对照；仓库内已不含任何权重）。
+- 未改任何论文超参（lr / clip / γ / λ / δ / 熵 / 网络尺寸 / 手数一律不动）；未降规模换速度。

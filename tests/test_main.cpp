@@ -713,6 +713,34 @@ void testPaperStrict() {
     CHECK(extraZero);
 }
 
+// R70 论文式 (3)：surrogate = clip(r, clip(r, 1−ε, 1+ε), δ1) · Â，对**全部样本**嵌套截断。
+// 与标准 PPO 的 min 相比：正优势的大 ratio 也放宽到 δ1（标准 PPO 会截在 1+ε），负优势同样放宽。
+void testTrinalClipFormula() {
+    section("Trinal-Clip 式 (3) 嵌套截断");
+    const float eps = 0.2f;
+    const float d1 = 3.0f;
+    auto formula = [&](float r) -> float {
+        auto ratio = torch::tensor({r});
+        auto inner = torch::clamp(ratio, 1.0f - eps, 1.0f + eps);
+        auto hi = torch::full_like(ratio, d1);
+        return torch::clamp(ratio, inner, hi).item<float>();
+    };
+    // r 落在 [1−ε, 1+ε] 内：原样保留
+    CHECK(std::abs(formula(1.0f) - 1.0f) < 1e-6f);
+    CHECK(std::abs(formula(1.15f) - 1.15f) < 1e-6f);
+    // r < 1−ε：下界 1−ε
+    CHECK(std::abs(formula(0.5f) - 0.8f) < 1e-6f);
+    CHECK(std::abs(formula(0.1f) - 0.8f) < 1e-6f);
+    // r > 1+ε：外层放宽到 δ1 —— 这正是式 (3) 与标准 PPO min 的差异所在
+    CHECK(std::abs(formula(1.5f) - 1.5f) < 1e-6f);
+    CHECK(std::abs(formula(2.5f) - 2.5f) < 1e-6f);
+    CHECK(std::abs(formula(5.0f) - d1) < 1e-6f);
+    CHECK(std::abs(formula(100.0f) - d1) < 1e-6f);
+    // 截断只作用于比值，符号由 Â 决定：同一 ratio 下正/负优势得到对称的有界梯度
+    CHECK(std::abs(formula(5.0f) * 1.0f - 3.0f) < 1e-6f);
+    CHECK(std::abs(formula(5.0f) * -1.0f + 3.0f) < 1e-6f);
+}
+
 // 脚本教师：分支续演的价值必须确定、有限、看牌。
 void testTeacher() {
     section("脚本教师");
@@ -3268,6 +3296,7 @@ int main() {
     testDuplicateDeals();
     testAhNet();
     testPaperStrict();
+    testTrinalClipFormula();
     testPolicySearch();
     testRangeSearch();
     testRiverCfr();

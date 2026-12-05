@@ -318,13 +318,15 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor surr2 = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip) * advMb;
             torch::Tensor surr = torch::min(surr1, surr2);
             if (config.trinalDelta1 > 0.0f) {
-                // R63 P0-2 Trinal-Clip（AlphaHoldem, AAAI-22, δ1=3）：负优势样本
-                // 的比值上界放宽到 δ1——大 ratio 的坏动作保留有界负梯度，而不是
-                // 被标准 PPO 的 min 截成零梯度（欠更新）或原始比值（爆梯度）。
-                torch::Tensor neg = advMb < 0;
-                torch::Tensor dual =
-                    torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
-                surr = torch::where(neg, torch::max(surr, dual), surr);
+                // R70 论文式 (3) 逐字对齐（AlphaHoldem, AAAI-22, δ1=3）：
+                //   surrogate = clip(r, clip(r, 1−ε, 1+ε), δ1) · Â
+                // 对**全部样本**（不分正负优势）做三重截断：下界 1−ε、内层上界 1+ε、
+                // 外层上界放宽到 δ1。取代标准 PPO 的 min —— 大 ratio 的正/负优势都只
+                // 保留有界梯度，而不是被 min 截成零梯度（欠更新）。
+                torch::Tensor inner =
+                    torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip);
+                torch::Tensor outerHi = torch::full_like(ratio, config.trinalDelta1);
+                surr = torch::clamp(ratio, inner, outerHi) * advMb;
             }
             torch::Tensor pgLoss = -surr.mean();
             torch::Tensor entropy =
@@ -633,13 +635,15 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             torch::Tensor surr2 = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip) * advMb;
             torch::Tensor surr = torch::min(surr1, surr2);
             if (config.trinalDelta1 > 0.0f) {
-                // R63 P0-2 Trinal-Clip（AlphaHoldem, AAAI-22, δ1=3）：负优势样本
-                // 的比值上界放宽到 δ1——大 ratio 的坏动作保留有界负梯度，而不是
-                // 被标准 PPO 的 min 截成零梯度（欠更新）或原始比值（爆梯度）。
-                torch::Tensor neg = advMb < 0;
-                torch::Tensor dual =
-                    torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
-                surr = torch::where(neg, torch::max(surr, dual), surr);
+                // R70 论文式 (3) 逐字对齐（AlphaHoldem, AAAI-22, δ1=3）：
+                //   surrogate = clip(r, clip(r, 1−ε, 1+ε), δ1) · Â
+                // 对**全部样本**（不分正负优势）做三重截断：下界 1−ε、内层上界 1+ε、
+                // 外层上界放宽到 δ1。取代标准 PPO 的 min —— 大 ratio 的正/负优势都只
+                // 保留有界梯度，而不是被 min 截成零梯度（欠更新）。
+                torch::Tensor inner =
+                    torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip);
+                torch::Tensor outerHi = torch::full_like(ratio, config.trinalDelta1);
+                surr = torch::clamp(ratio, inner, outerHi) * advMb;
             }
             torch::Tensor pgLoss = -surr.mean();
             torch::Tensor entropy = -(probs * torch::nan_to_num(logProbs, 0.0)).sum(1).mean();
