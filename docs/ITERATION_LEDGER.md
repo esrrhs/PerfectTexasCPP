@@ -3571,3 +3571,83 @@ P1/P2 入选规则用哪个口径？（**当前两者选到同一检查点 C/bes
 ① **首段停闸读数（~01:35）**：≤ −0.45 ⇒ 链被杀（预登记不续跑），改送 main 的最终权重；
 ② main 是否继续上行（+161 → ?）与 best 是否再刷新；③ C/E 是否继续走弱（决定是否提前停臂腾核）；
 ④ 三臂 ETA 与 12k 完成时刻（预计 12-01 10:00 前后出全 12k 报告）。
+
+---
+
+## R70 P0：AlphaHoldem 论文严格对齐 · 代码落地（0 训练算力，12-05 15:0x–15:2x）
+
+> 依据：`docs/R70_PAPER_ALIGN_CHANGES.md`（改动规格）+ `docs/R70_EXECUTION_PLAN.md`（阶段/门禁）。
+> 用户 12-05 裁决：「先停实验、严格对齐论文后再训练；不接受用调参/缩小规模掩盖问题」。
+> 本条目只记 P0（代码落地 + 门禁读数），不含任何性能结论。
+
+### 0. 停表事实（写死，可核对）
+
+| 项 | 状态 | 证据（12-05 15:17 复核） |
+|---|---|---|
+| R66-61k 续训 | **已停** | `launchctl list` 中 `com.perfecttexas.r66shared` / `com.perfecttexas.r66ext` **均不在列表**（已 bootout）；`~/Library/LaunchAgents/` 里 plist 文件仍在（可逆） |
+| `ps` | **无 `perfecttexas` 进程** | `ps aux \| grep [p]erfecttexas` 无命中 |
+| **本轮新发现** | **8 个 R63/R65 遗留 launchd 作业仍在列表**（PID 列 `-`、exit 0），plist 带 `KeepAlive=true` ⇒ 处于「每 10 s 重入、因 DONE_FLAG 立刻退出」的空转状态 | `r65mains2` `r65ctrl` `r65split.solid2` `r63p2c` `r65ext2` `r65split.clone` `r65main` `r65s2final12k` |
+| 处置 | **12-05 15:17 已全部 `launchctl bootout`**（plist **未删**，需要时可再 bootstrap） | 复核：`launchctl list` 已无任何 `com.perfecttexas.*` |
+| 旧检查点 | **全部作废**（19 槽） | 动作空间 19→9 后参数形状不变，见 §3 的显式拒绝证据 |
+
+> 归因：这些遗留作业是 R63/R65「跑满后未 bootout」留下的空转壳。它们违反 R70「不在长跑期间并行跑旧配方臂」的前提（一旦某个链的 STOP/DONE 标记被清掉就会复活旧臂）。**本轮顺手清表，清单与时刻已写在上表，可回滚。**
+
+### 1. 代码改动（R70，逐文件）
+
+| 文件 | 改动 | 规格出处 |
+|---|---|---|
+| `include/texas/hu.hpp` | `kMaxSizes 16→5`、`kNumActions 19→9`；槽位改 `kSlotFold=0 / kSlotCheck=1 / kSlotCall=2 / kSlotSize0=3 / kSlotAllIn=8`；新增 `isCheckCallSlot()` / `slotKind3()` + 3 条 `static_assert`；`HistEntry` 加 `int16_t needBefore`；删 R65 两个 band 全局量 | §1.1 / §3 |
+| `src/hu.cpp` | 删 `bandEdges()`；新增 `paperRaiseTos()`（`raiseTo = callTo + round(f·(pot+need))`，f∈{0.5,0.75,1,1.5,2}）；`legalMoves()` 重写（need>0 → fold+call；need==0 → 只有 check；尺寸槽 `toHi==to`；all-in 槽 `to==toHi==maxRaiseTo`）；`applyMove()` 在改 `contrib` 前取 `needBefore` 并传给 `pushHist()` | §1.2 / §1.3 / §3 |
+| `src/features.cpp` | `actOptionOf()` 增 `needBefore` 参数，改用 `ratio=(delta−needBefore)/(potBefore+needBefore)`；**合法掩码直接用 `lm.slot`**（槽位号 == 张量列号，不再二次映射） | §3 |
+| `include/texas/features.hpp` | 注释与 `static_assert(kActOptions==kNumActions)` | §3 |
+| `src/rollout.cpp` + `include/texas/rollout.hpp` | 18 处 `kSlotCheckCall` → `isCheckCallSlot` / `slotKind3`；`Snapshot` 加 `elo`；`HistoricalPool` 加 `elo` / `bestIdx` / `bestK` / `uniqueMembers()` / `rebuildElo()` / `rebuildBest(K)`（前 K 名单按快照**去重**）；`RolloutConfig` 加 `kBest`，K-Best 命中时从 ELO 前 K **均匀**抽、PFSP 关闭 | §2 / §6 |
+| `src/main.cpp` | 11 处 `kSlotCheckCall` 修复（含行为克隆标签 check/call 分列、标签分布打印分列）；`--k-best`；`--historical-prob` 正式名（`--league` 留作别名）；联赛改**全池 round-robin + 标准 ELO（K=16，scale=400）**；动作空间版本标记 `meta.txt`（存盘写、加载核对，不过就**显式拒绝**）；`--preflop-band-*` 显式报错；启动日志新增 `actor params` / `PPO:` / `conv=` / `kNumActions`；`policy-stats` 新增 **9 槽直方图** | §2 / §4 / §5 / §6 / §8 / §9 |
+| `src/blueprint.cpp` | `AB_CHECK_CALL` 按 `toCall(s,s.toAct)>0` 分流到 `kSlotCall` / `kSlotCheck` | §2 |
+| `src/slumbot.cpp` `src/turncfr.cpp` `src/rivercfr.cpp` | 各 1 处 → `isCheckCallSlot` | §2 |
+| `include/texas/ppo.hpp` | `gamma` 默认 `1.0 → 0.999`（论文口径） | §5 |
+| `tests/test_main.cpp` | 重写尺寸带断言（每档 `to==toHi`、严格单调、`>=minRaiseTo`、`<maxRaiseTo`、档数 ≤5、all-in 独立）；**删掉「可达金额连续」断言**，改为「恰为固定档位集合」并断言翻前首决策 = `{200,250,300,400,500}`；`amountInBand` 保留单调性 + 新增 `lo==hi` 恒等；新增 4 组断言（need>0→fold+call / need==0→只有 check、槽位号==张量列号逐位一致、历史「pot raise」写第 5 列 `3+2`、check/call 助手与 `slotKind3`） | §8 |
+| 另 12 处 `ModelConfig` 构造点 | 补 `--conv-w1/2/3` 解析（之前只有 `train`/`policy-stats` 有）⇒ 8.6M 检查点到处装得上；`match` 的 B 侧另加 `--b-conv-w1/2/3` | §4 |
+
+> 提交范围：**只提交 R70 相关改动**。工作区里原有的 R65/R66/R68 未提交改动（`docs/GOAL.md`、`docs/ITERATION_LEDGER.md` 的历史段、`include/texas/slumbot.hpp`、`src/main.cpp` 的 R68 big-pot 闸门与 R65 尺寸带读数、`src/slumbot.cpp` 的 R68 块）**一律不提交、也不丢弃**，仍留在工作区。`src/main.cpp` / `src/slumbot.cpp` 用「重建提交版本 + `update-index`」的方式只把 R70 部分放进本次提交。
+> 例外（**显式记录**）：R70 的论文命令 `--ah-net --shared-actor` 依赖 R66 已写好的「伪孪生共享 actor」支持（HEAD 里是 `--ah-net 暂不支持 --shared-actor` 直接报错）。该 hunk 只有 3 行，**单独随本次提交进入**，否则提交出来的代码跑不了自己的规格命令。
+
+### 2. P0 门禁读数（逐条，全过）
+
+| 门禁项 | 读数 | 判定 |
+|---|---|---|
+| `cmake -S . -B build_r70 && cmake --build build_r70 -j` | **0 error**（仅 6 条既有 unused 警告） | ✅ |
+| `build_r70/perfecttexas_tests` | **49,841 通过 / 0 失败** | ✅ |
+| 编译期无 `kSlotCheckCall` 残留 | `rg kSlotCheckCall src include tests` → **空** | ✅ |
+| `--help` 无 `--preflop-band-*` | 无命中 | ✅ |
+| 旧脚本传 `--preflop-band-*` | **显式报错并退出 rc=2**（不是静默忽略） | ✅ |
+| 50 手冒烟：actor params | **`actor params: 8629814`**（critic 7,089,745） | ✅ |
+| 50 手冒烟：PPO 回显 | **`lr=0.0003 clip=0.2 gamma=0.999 lambda=0.95 trinalDelta1=3 valueClip=1 entropy=0 minibatch=512 epochs=4`** | ✅ |
+| 50 手冒烟：动作空间 | **`kNumActions=9`**；`conv=96/192/384`、`hidden=912`、`ahNet=1` | ✅ |
+| 50 手冒烟：健康 | 无 NaN、无异常终止、rc=0；`entropy 1.738`、`kl 8.2e-04`、`pgLoss −0.0043`、`vLoss 0.0247` | ✅ |
+| `policy-stats` 9 槽直方图（check/call 分列） | `n=1940 \| fold 16.3% \| **check 4.5%** \| **call 17.0%** \| 0.5x 12.2% \| 0.75x 12.6% \| 1x 10.5% \| 1.5x 9.6% \| 2x 9.7% \| all-in 7.6%`（400 手，冒烟权重） | ✅ |
+| 旧 ahNet 检查点 `--resume` 被拒 | `~/models/r66_shared` → **「动作空间不兼容」**，rc=1 | ✅ |
+| 旧 LSTM 检查点被拒 | `ckpt_v12` → 「动作空间不兼容」，加载失败 | ✅ |
+| 新 R70 检查点可 resume | `ckpt_r70_smoke` → `resumed from …`；`meta.txt` = `action_space=9` | ✅ |
+| 联赛链路（4 updates，`--eval-every 1`） | `[league] rr: 2→3→4→5 成员全池循环赛`；ELO 随轮次更新（当前 1500.2→1492.0→1492.5→1485.0），前 K 名单非空且在变（`u1=1508` → `u1=1523 u2=1477` → `u1=1544 u3=1485 u2=1471`） | ✅ |
+| 训练池无脚本对手 | 冒烟回显：规则 0.00 / 随机 0.00 / 稳健 0.00 / 胜率 0.00 / 搜索 0.00 …；`--rule-prob 0 --random-prob 0 --solid-prob 0 --champion-prob 0 --extra-opponent-prob 0` | ✅ |
+
+### 3. 归因（机制，不是表象）
+
+1. **旧检查点为什么"能加载成功却是垃圾"**：19 槽 → 9 槽只改了 `kNumActions`（logits 的**列数**），**任何参数张量的形状都没变**（`head` 是 `Linear(hidden·2 → 1)`，与动作数无关）。所以 libtorch 的严格加载会「成功」，产出一个语义完全错位的策略。⇒ 版本探针**不能靠权重形状**，改成存盘写 `meta.txt`（`action_space=N`）+ 加载前核对，不过就拒绝。探针放在 `loadModels`/`loadActors` 统一守卫 ⇒ `eval`/`match`/`slumbot`/`policy-stats` 也一并拒绝旧检查点（不只是 `train --resume`）。
+2. **动作张量为什么以前和策略槽不同源**：`actOptionOf()` 旧口径是 `delta/potBefore`，而新动作是 `delta = need + f·(pot+need)`。面对下注时两者不等价（翻前 pot=150、need=50、f=1：旧口径 250/150=1.67 → 误记成 1.5 档；新口径 (250−50)/200=1.00 → 正确落在 1.0 档）。⇒ 加 `needBefore` 一维（`HistEntry` + `applyMove` 取值时机）后，历史编码与策略槽逐位对齐；单测里「pot raise 写第 5 列」就是钉这条。
+3. **合法掩码不要再做二次映射**：掩码行原来自己算一遍 option 编号，与 `legalMoves()` 的槽位是两套推导，必然漂移。⇒ 直接写 `lm.slot`，槽位号 == 张量列号变成**构造性成立**，单测用「掩码行的列集合 == legalMoves 的槽位集合」守住。
+4. **ELO 必须按快照去重**：历史池的 `recent` 与 `archive` 持有**同一批 shared_ptr**（`push()` 同时塞进两个队列）。若按扁平下标写回 ELO，同一个快照会被写两次且值不同（后写覆盖先写）。⇒ 联赛成员表改用 `uniqueMembers()`（按指针去重），`bestIdx` 也去重（否则前 K 会被同一个快照占两个名额 = 隐性加权）。
+
+### 4. 裁决
+
+- **P0 通过** ⇒ 进入 **P1（100 updates 吞吐/显存标定）**。
+- P1 目标：把「1–3 年」从估计变成实测（`hands/s`、`upd/h`、峰值内存、checkpoint 落盘耗时），重算 `ETA_days = 50000 / upd_per_hour / 24`。**P1 的 ETA 若 > 5 年或吞吐有 10× 级异常 ⇒ 停表请示，不得缩网络、不得减手数**（执行计划 §4 第 1 条）。
+- P1 之前的已知下限：冒烟（50 手/update、6 worker、8.6M 网）实测 **0.14 upd/s**，但这是「50 手一 update」的极小批量口径（含固定开销），**不能外推**；P1 用 `--games 54000` 才是论文规模口径。
+- **偏离登记**（按改动文档 §11）：本轮**未偏离任何论文超参**（lr/clip/γ/λ/δ/网络尺寸/熵/规模一律按论文）。实现层面与文档字面不同的 5 处已写入 `docs/R70_PAPER_ALIGN_CHANGES.md` §11 的偏离登记表（动作空间版本探针改用 `meta.txt`、`--historical-prob` 正式名、policy-stats 新增 9 槽直方图、旧检查点拒绝范围扩到 eval/match/slumbot/policy-stats、五档在 min-raise 裁剪下可能不足 5 档）。
+- **本轮未做**：未启动任何训练（0 训练算力）；未占用外部通道；未覆盖任何旧 CSV/日志/检查点；未改 R65/R66 的既有配方；未并行跑任何旧臂。
+
+### 5. 下一步
+
+1. 建 P1 脚本：`--updates 100 --games 54000 --workers 6 --eval-every 50`，跑满后把 `hands/s`、`upd/h`、峰值内存、`metric_log.csv` 行数写回本账本并重算 ETA。
+2. P1 过闸后进 P2（500 updates 的 7 项结构检查：9 槽全覆盖 / 熵未塌 / 加注只出 5 档 / 翻前开牌 2–3BB / ELO 前 K 会变 / 快照可往返 / 脚本对手采样 0）。
+3. P2 过闸后固化 P3 长跑命令（launchd + `caffeinate`，50,000 updates × 54,000 games ≈ 2.7B 手）。

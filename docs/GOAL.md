@@ -208,6 +208,7 @@
 
 | 任务 | 状态 | PID | 日志 / 输出 | 预计结束 | 结束后该做什么 |
 |---|---|---|---|---|---|
+| **R70 论文严格对齐重训（r70_paper）** | **P0 代码落地完成（0 训练算力），P1 吞吐标定待启动（12-05 15:2x）**：nb=9 动作空间（fold/check/call/5 档固定加注/all-in）、8.6M 伪孪生（actor params **8,629,814**）、Trinal-Clip PPO（γ=0.999、δ1=3、value-clip、Adam 3e-4、熵 0）、K-Best Self-Play（ELO 前 8 均匀、全池 round-robin K=16/scale=400、训练池无脚本对手）、50k updates × 54,000 games ≈ 2.7B 手。门禁：单测 **49,841/0**、50 手冒烟无 NaN、policy-stats 9 槽直方图 check/call 分列、旧 19 槽检查点被显式拒绝（「动作空间不兼容」）。**R66-61k 与 8 个 R63/R65 遗留 KeepAlive 作业已全部 bootout** | — | 代码见 commit（build 目录 `build_r70/`）；账本「R70 P0」 | P1 100 updates 标定 ⇒ ETA 实测（预计 1–3 年） | P1 过闸（ETA ≤ 5 年、内存 <80%、无空转）→ P2 500 updates 结构检查 → P3 launchd 长跑 50k iterations → P4 外部 12k/200k 验收（`tools/ext_report.py` 逐手重算，禁止跨段 hand 合并） |
 | 外部 s96013（`stn2` 基线扩样，seed 96013，1500 手） | **完成** | — | `~/models/ext_stn2_s96013.log`、`~/models/ext_stn2/s96013_base.csv` | 12:31 结束 | −0.221 BB/手，已并入 15k 基线（−0.635 ± 0.147） |
 | R12 训练臂（`r12_foldreg`，`--fold-regret-coef 0.10`，seed 10101） | **完成，拒绝** | — | `~/models/r12_foldreg.log`、`~/models/r12_foldreg/` | 11:59 跑满 1,500 | 闸门 **0.376**（−5.5%，门槛 −30%）、坏跟 0.029→0.035；已入账本，不占外部 |
 | R13 训练臂（`r13_bluffer`，`--maniac-prob 0.10 --maniac-postflop-only`，seed 13101） | **完成，拒绝** | — | `~/models/r13_bluffer.log`、`~/models/r13_bluffer/` | 12:00 跑满 1,500 | 闸门 **0.419**（+5.3%）、坏跟 0.047、random 锚点 +1238→+195；已入账本，不占外部 |

@@ -9,62 +9,17 @@ namespace texas {
 
 namespace {
 
-// 每街尺寸阶梯的目标投入额。
-//   翻牌前：上次加注额的倍数，开局 lastRaiseTo = 100（大盲）→ 220/250/300/400/550
-//   翻牌后：在上次加注额之上加底池比例，无人下注时就是纯底池比例下注
-
 int g_defaultMaxRaises = kNoRaiseCap;
 
-// 把合法加注区间 [lo, hi) 切成至多 kMaxSizes 个**连续的带**，返回端点数。
-//
-// 端点不按等距切，而是取扑克里的常用尺寸当分界（翻前 = 上次加注额的倍数、
-// 翻后 = 底池比例），最后再补一个宽到全下前一档的尾带。这样：
-//   * 常用尺寸附近带很窄 -> 落点精度高；
-//   * 尾带覆盖 [最后一个锚点, 全下) -> 任何大注金额照样打得出来。
-// 于是"金额没有预设档位"和"动作槽别浪费在离谱尺寸上"两件事同时成立。
-//
-// edges 容量必须 >= kMaxSizes + 1。
-int bandEdges(const HUState& s, int p, int* edges) {
-    const int lo = minRaiseTo(s, p);
-    const int hi = maxRaiseTo(s, p);  // 全下金额，单独占一槽，不进带
-    if (lo >= hi) return 0;
-
-    int m = 0;
-    edges[m++] = lo;
-    auto push = [&](int a) {
-        if (a < lo) a = lo;
-        if (a > hi) a = hi;
-        if (a <= edges[m - 1]) return;  // 去重（尺寸够小时多个锚点会重合）
-        edges[m++] = int(a);
-    };
-
-    if (s.street == ST_PREFLOP) {
-        // 相对"上次加注额"的倍数。开局 lastRaiseTo = 大盲。
-        static const double kMul[] = {2.2, 2.5, 3.0, 4.0, 5.5, 8.0, 12.0, 20.0, 35.0, 60.0};
-        const double base = double(s.lastRaiseTo);
-        for (double k : kMul) {
-            if (m >= kMaxSizes) break;
-            push(static_cast<int>(std::llround(base * k)));
-        }
-    } else {
-        // 在"跟注额"之上加底池比例；无人下注时 lastRaiseTo = 0，就是纯底池比例。
-        static const double kFrac[] = {1.0 / 4, 1.0 / 3, 1.0 / 2, 2.0 / 3, 3.0 / 4,
-                                       1.0,     1.25,    1.5,     2.0,     3.0,   5.0};
-        const double pot = double(s.pot());
-        const double base = double(s.lastRaiseTo);
-        for (double f : kFrac) {
-            if (m >= kMaxSizes) break;
-            const double inc = std::max<double>(double(kBigBlind), f * pot);
-            push(static_cast<int>(std::llround(base + inc)));
-        }
-    }
-    if (edges[m - 1] != hi) push(hi);
-    return m;  // m 个端点 -> m-1 个带
-}
+// 论文 5 档加注比例：raiseTo = callTo + round(f * (pot + need))。
+// 采用标准 NLHE 的 "pot-sized raise" 口径：跟注额 + f×(底池+跟注额)，
+// 与 Figure 3 的 "bet pot" 语义一致（翻前开牌 pot = 3BB）。
+// 低于 minRaiseTo 的档非法（跳过）；>= maxRaiseTo 的档交给 all-in 槽。
+constexpr double kPaperFrac[5] = {0.5, 0.75, 1.0, 1.5, 2.0};
 
 // 无加注上限时一手牌的动作条数可能超过 kMaxHist。满了之后**左移**而不是
 // 直接丢弃：网络只看最近 12 步，丢掉最新的会让 LSTM 看到过期的历史。
-void pushHist(HUState& s, int seat, int kind, int to) {
+void pushHist(HUState& s, int seat, int kind, int to, int needBefore) {
     if (s.histLen >= kMaxHist) {
         std::memmove(&s.hist[0], &s.hist[1], sizeof(HistEntry) * (kMaxHist - 1));
         --s.histLen;
@@ -75,6 +30,7 @@ void pushHist(HUState& s, int seat, int kind, int to) {
     e.street = s.street;
     e.to = static_cast<int16_t>(to);
     e.potAfter = static_cast<int32_t>(s.pot());
+    e.needBefore = static_cast<int16_t>(needBefore);
 }
 
 // 本街结束：发下一条街，或者直接跑到摊牌。
@@ -181,6 +137,24 @@ void setDefaultMaxRaises(int n) {
 
 int defaultMaxRaises() { return g_defaultMaxRaises; }
 
+int paperRaiseTos(const HUState& s, int p, int* out) {
+    const int need = toCall(s, p);
+    const int callTo = int(s.contrib[p]) + need;
+    const int lo = minRaiseTo(s, p);
+    const int hi = maxRaiseTo(s, p);
+    if (lo >= hi) return 0;
+    const double unit = double(s.pot()) + double(need);
+    int m = 0;
+    for (double f : kPaperFrac) {
+        if (m >= kMaxSizes) break;
+        const int to = callTo + static_cast<int>(std::llround(f * unit));
+        if (to < lo) continue;   // 低于最小加注额：这一档不合法
+        if (to >= hi) continue;  // >= 全下额：交给 all-in 槽
+        out[m++] = to;
+    }
+    return m;
+}
+
 HUState makeState(const Card* hole0, const Card* hole1, const Card* board, int boardN) {
     HUState s;
     s.hole[0][0] = static_cast<uint8_t>(hole0[0]);
@@ -231,36 +205,44 @@ int legalMoves(const HUState& s, LegalMove* out) {
     const int myStack = s.stack[p];
     int n = 0;
 
+    // need > 0：弃牌 + 跟注是两个**不同**的槽（R70 论文 nb=9）。
+    // need == 0：只发 check，**不发 fold**（没有可弃的牌）。
     if (need > 0) {
         out[n].slot = kSlotFold;
         out[n].mv.kind = MK_FOLD;
         out[n].mv.to = s.contrib[p];
         ++n;
+
+        const int callTo = s.contrib[p] + std::min(need, myStack);
+        out[n].slot = kSlotCall;
+        out[n].mv.kind = MK_CALL;
+        out[n].mv.to = static_cast<int16_t>(callTo);
+        ++n;
+    } else {
+        out[n].slot = kSlotCheck;
+        out[n].mv.kind = MK_CHECK;
+        out[n].mv.to = s.contrib[p];
+        ++n;
     }
 
     const int callTo = s.contrib[p] + std::min(need, myStack);
-    out[n].slot = kSlotCheckCall;
-    out[n].mv.kind = (need > 0) ? MK_CALL : MK_CHECK;
-    out[n].mv.to = static_cast<int16_t>(callTo);
-    ++n;
-
     const int maxTo = s.contrib[p] + myStack;
     // 加注次数上限默认是 0 = 无上限（ACPC 口径）。设了上限时按上限截断。
     const bool raiseAllowed =
         (s.maxRaisesPerStreet == 0 || s.numRaises < s.maxRaisesPerStreet);
     const bool canRaise = raiseAllowed && !s.allin[o] && myStack > need;
     if (canRaise) {
-        // 尺寸槽 = 把 [最小加注额, 全下额) 在对数尺度上切成的带。全下单独占一槽，
-        // 所以带只覆盖到 maxTo - 1；带内的具体金额由调用方在 [to, toHi] 里取任意值。
-        int edges[kMaxSizes + 1];
-        const int m = bandEdges(s, p, edges);
-        for (int i = 0; i + 1 < m && i < kMaxSizes; ++i) {
+        // 5 个固定加注档（论文口径）。每档是**单点金额**（toHi == to）。
+        int tos[kMaxSizes];
+        const int m = paperRaiseTos(s, p, tos);
+        for (int i = 0; i < m; ++i) {
             out[n].slot = slotOfSize(i);
             out[n].mv.kind = MK_RAISE;
-            out[n].mv.to = static_cast<int16_t>(edges[i]);
-            out[n].toHi = edges[i + 1] - 1;
+            out[n].mv.to = static_cast<int16_t>(tos[i]);
+            out[n].toHi = tos[i];
             ++n;
         }
+        // 全下单独占一槽（to == toHi == maxRaiseTo）。
         if (maxTo > callTo) {
             out[n].slot = kSlotAllIn;
             out[n].mv.kind = MK_ALLIN;
@@ -278,11 +260,14 @@ void applyMove(HUState& s, const Move& m, Rng& rng) {
     if (s.finished) return;
     const int p = s.toAct;
     const int o = 1 - p;
+    // R70：在改 contrib **之前**取跟注缺口。动作张量按
+    // (delta - need)/(pot + need) 把加注映射回 5 个固定档，缺了它档位会错位。
+    const int needBefore = toCall(s, p);
 
     if (m.kind == MK_FOLD) {
         s.folded = static_cast<uint8_t>(p);
         s.finished = 1;
-        pushHist(s, p, MK_FOLD, s.contrib[p]);
+        pushHist(s, p, MK_FOLD, s.contrib[p], needBefore);
         return;
     }
 
@@ -305,7 +290,7 @@ void applyMove(HUState& s, const Move& m, Rng& rng) {
     }
     if (s.stack[p] == 0) s.allin[p] = 1;
 
-    pushHist(s, p, m.kind, to);
+    pushHist(s, p, m.kind, to, needBefore);
 
     if (s.acted[0] && s.acted[1] && s.contrib[0] == s.contrib[1]) {
         closeStreet(s);

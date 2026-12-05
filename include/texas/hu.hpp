@@ -32,12 +32,13 @@ namespace texas {
 constexpr int kStartingStack = 20000;  // 200BB，对齐 ACPC
 constexpr int kSmallBlind = 50;
 constexpr int kBigBlind = 100;         // ACPC：大盲 100、小盲 50
-// 每街的"下注尺寸带"数。带与带之间在**对数尺度**上均分整个合法区间
-// [最小加注额, 全下额)，带内可落成任意整数金额——所以金额不是预设档位，
-// 而是"策略选一段量级、带内取任意值"，和 ACPC 的整数金额一致。
-constexpr int kMaxSizes = 16;
-// 网络动作槽：fold / check-call / kMaxSizes 个尺寸带 / all-in
-constexpr int kNumActions = kMaxSizes + 3;
+// R70：论文 nb=9 动作空间。fold / check / call / 5 档加注 / all-in。
+// 5 档是**固定金额**（不再是"带内任意金额"）：
+//   raiseTo = callTo + round(f * (pot + need))，f ∈ {0.5, 0.75, 1, 1.5, 2}
+// 槽位号与 features.cpp 的 9 列动作张量**列号完全一致**：
+//   fold=0, check=1, call=2, sizes=3..7, allin=8
+constexpr int kMaxSizes = 5;
+constexpr int kNumActions = 9;
 constexpr int kMaxHist = 64;           // 一手牌的动作条数上限（无加注上限后要放宽）
 
 // 每街加注次数上限。0 = 无上限，与 ACPC 一致。
@@ -60,15 +61,32 @@ enum MoveKind : uint8_t {
 
 // 动作槽位映射（全局固定，与具体局面无关）：
 //   0              fold
-//   1              check / call
-//   2 .. 2+K-1     第 i 个尺寸带：只表示"打多大这个量级"，带内金额任意
+//   1              check（need == 0 时唯一的非加注动作）
+//   2              call（need > 0 时的跟注动作）
+//   3 .. 3+K-1     第 i 个加注档：固定金额 to = callTo + round(f_i*(pot+need))
 //   kNumActions-1  all-in
 constexpr int kSlotFold = 0;
-constexpr int kSlotCheckCall = 1;
-constexpr int kSlotSize0 = 2;
-constexpr int kSlotAllIn = kNumActions - 1;
+constexpr int kSlotCheck = 1;
+constexpr int kSlotCall = 2;
+constexpr int kSlotSize0 = 3;   // 3..7 = 0.5/0.75/1/1.5/2 倍底池
+constexpr int kSlotAllIn = 8;
+
+static_assert(kSlotAllIn == kNumActions - 1, "all-in 槽必须是最后一个");
+static_assert(kSlotSize0 + kMaxSizes == kSlotAllIn, "5 档加注必须正好填满 3..7");
+static_assert(kSlotFold == 0 && kSlotCheck == 1 && kSlotCall == 2,
+              "槽位号必须与 features.cpp 的动作张量列号一致");
 
 inline int slotOfSize(int i) { return kSlotSize0 + i; }
+
+// check 与 call 现在是**两个不同的槽**（R70 论文 nb=9）：任何给定局面里
+// 它们最多出现一个（need==0 出 check，need>0 出 call），所以按"是 check
+// 还是 call"搜索合法动作时用这个助手即可。
+inline bool isCheckCallSlot(int slot) { return slot == kSlotCheck || slot == kSlotCall; }
+
+// 0 = fold, 1 = check/call, 2 = raise/all-in；替换全项目 9 处三元表达式。
+inline int slotKind3(int slot) {
+    return slot == kSlotFold ? 0 : (isCheckCallSlot(slot) ? 1 : 2);
+}
 
 struct Move {
     uint8_t kind = MK_CHECK;
@@ -81,6 +99,10 @@ struct HistEntry {
     uint8_t street = 0;
     int16_t to = 0;      // 本街投入额
     int32_t potAfter = 0;  // 动作后的底池。200BB 下单手底池可达 40000，int16 会溢出
+    // R70：动作**之前**行动者的跟注缺口（need）。动作张量按
+    // ratio = (delta - need) / (pot + need) 把加注映射回 5 个固定档，
+    // 缺了这一维就会出现"面对下注时档位错位"（见 features.cpp::actOptionOf）。
+    int16_t needBefore = 0;
 };
 
 struct LegalMove {
@@ -120,6 +142,10 @@ struct HUState {
 void setDefaultMaxRaises(int n);
 int defaultMaxRaises();
 
+// R65 的翻前尺寸带锚点封顶（--preflop-band-cap-mul / --preflop-band-max-bb）
+// 已随 R70 的固定 5 档动作空间一并删除：固定档下这两个开关没有意义，
+// 静默保留会让旧脚本"看起来生效"。
+
 
 using Rng = std::mt19937_64;
 
@@ -138,10 +164,19 @@ inline int toCall(const HUState& s, int p) {
 
 // 枚举当前局面的合法动作（含 slot）。返回条数。
 //
-// 尺寸槽不再对应固定金额：每个尺寸槽是一个**闭区间带** [mv.to, toHi]，
-// 带内任何整数金额都合法。这样金额本身没有预设档位（ACPC 的规则就是
-// "任何不小于最小加注的整数额"），策略只需要选带，具体金额由 amountInBand 落点。
+// R70（论文 nb=9）：
+//   need > 0  → fold(kSlotFold) + call(kSlotCall)
+//   need == 0 → check(kSlotCheck)（**不发 fold**）
+//   可加注时  → 若干个尺寸槽 kSlotSize0+i，每个是**固定金额**（toHi == to），
+//                再加一个 all-in 槽（to == toHi == maxRaiseTo）。
+// LegalMove.toHi 字段保留，但尺寸槽上恒等于 to，这样全项目 30 余处
+// amountInBand(mv.to, toHi, u) 自动退化为恒等，不需要改调用点。
 int legalMoves(const HUState& s, LegalMove* out);
+
+// 论文 5 档的固定加注金额：raiseTo = callTo + round(f * (pot + need))，
+// f ∈ {0.5, 0.75, 1, 1.5, 2}。低于 minRaiseTo 的档跳过，>= maxRaiseTo 的档
+// 交给 all-in 槽。返回写入 out 的档数（<= kMaxSizes）。
+int paperRaiseTos(const HUState& s, int p, int* out);
 
 // 合法加注区间（本街投入额的绝对值，闭区间）。不能加注时 lo > hi。
 int minRaiseTo(const HUState& s, int seat = -1);

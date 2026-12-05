@@ -147,7 +147,7 @@ void testRules() {
     int lastTo = -1;
     bool increasing = true;
     for (int i = 0; i < n; ++i) {
-        if (lm[i].slot == texas::kSlotCheckCall) ++callCount;
+        if (texas::isCheckCallSlot(lm[i].slot)) ++callCount;
         if (lm[i].mv.kind == texas::MK_RAISE) {
             if (lm[i].mv.to <= lastTo) increasing = false;
             lastTo = lm[i].mv.to;
@@ -162,7 +162,7 @@ void testRules() {
     // 跟注 → 大盲获得行动权
     texas::Move call{};
     for (int i = 0; i < n; ++i) {
-        if (lm[i].slot == texas::kSlotCheckCall) call = lm[i].mv;
+        if (texas::isCheckCallSlot(lm[i].slot)) call = lm[i].mv;
     }
     texas::HUState s2 = s;
     texas::applyMove(s2, call, rng);
@@ -202,7 +202,7 @@ void testRules() {
         n = texas::legalMoves(allin, lm);
         texas::Move callAllIn{};
         for (int i = 0; i < n; ++i) {
-            if (lm[i].slot == texas::kSlotCheckCall) callAllIn = lm[i].mv;
+            if (texas::isCheckCallSlot(lm[i].slot)) callAllIn = lm[i].mv;
         }
         texas::applyMove(allin, callAllIn, rng);
         CHECK(allin.terminal());
@@ -342,7 +342,7 @@ void testFeatures() {
     texas::Move mv[2];
     texas::legalMoves(s, lm);
     for (int i = 0; i < n; ++i) {
-        if (lm[i].slot == texas::kSlotCheckCall) mv[0] = lm[i].mv;
+        if (texas::isCheckCallSlot(lm[i].slot)) mv[0] = lm[i].mv;
     }
     texas::applyMove(s, mv[0], rng);
     texas::legalMoves(s, lm);
@@ -497,25 +497,28 @@ void testAhNet() {
     CHECK(obs.cardT[2 * 52 + cardCell(texas::parseCard("2c"))] == 0.0f);
     CHECK(obs.cardT[4 * 52 + cardCell(texas::parseCard("Jh"))] == 1.0f);
 
-    // ---- 2) 动作张量：翻前 SB 开 3x（to=300, delta=250, potBefore=150 → 1.67 → 1.5x 档）----
+    // ---- 2) 动作张量：翻前加注到 300（delta=250, needBefore=50, potBefore=150）
+    //    ratio = (250-50)/(150+50) = 1.0 → 第 5 列（3+2，f=1.0 档）。
+    //    旧口径 delta/pot = 1.67 会错记成 1.5 档（第 6 列）。----
     texas::HUState s2 = rigged("Ah", "Ks", "Qd", "Jc");
     texas::Move open = texas::makeRaise(s2, 300, 0);
     CHECK(open.kind == texas::MK_RAISE);
     texas::applyMove(s2, open, rng);
     texas::encodeObservation(s2, obs, 0.5f);
     const int ch0 = 0 * 36;  // 街 0 槽 0
-    CHECK(obs.actT[ch0 + 0 * 9 + 6] == 1.0f);  // p1 行，1.5x 档（列 6）
+    CHECK(obs.actT[ch0 + 0 * 9 + 5] == 1.0f);  // p1 行，1.0x 档（列 5）
+    CHECK(obs.actT[ch0 + 0 * 9 + 6] == 0.0f);  // 不是 1.5x 档（列 6）
     CHECK(obs.actT[ch0 + 0 * 9 + 2] == 0.0f);  // 不是 call
-    CHECK(obs.actT[ch0 + 2 * 9 + 6] == 1.0f);  // 和行
-    CHECK(obs.actT[ch0 + 3 * 9 + 6] == 1.0f);  // 当时合法
+    CHECK(obs.actT[ch0 + 2 * 9 + 5] == 1.0f);  // 和行
+    CHECK(obs.actT[ch0 + 3 * 9 + 5] == 1.0f);  // 当时合法
     // 当前合法掩码在末槽行 3（本街已用 1 槽 → 槽 1）：fold/call/all-in 合法，check 不合法
     const int legalRowBase = 1 * 36 + 3 * 9;
     CHECK(obs.actT[legalRowBase + 0] == 1.0f);
     CHECK(obs.actT[legalRowBase + 2] == 1.0f);
     CHECK(obs.actT[legalRowBase + 8] == 1.0f);
     CHECK(obs.actT[legalRowBase + 1] == 0.0f);
-    // 加注档：最小加注 to=600 → delta 500 / pot 400 = 1.25 → 最近 1.0x（列 5）
-    CHECK(obs.actT[legalRowBase + 5] == 1.0f);
+    // R70：5 档全部合法（列 3..7），槽位号直接就是张量列号。
+    for (int c = 3; c <= 7; ++c) CHECK(obs.actT[legalRowBase + c] == 1.0f);
 
     // ---- 3) 双 ConvNet 前向/反向 + 存取 + 旧检查点拒绝 ----
     texas::nn::ModelConfig amc;
@@ -1034,8 +1037,10 @@ void testRangeSearch() {
 
     texas::Rng rng(9091);
     texas::HUState st;
-    // 翻前 b200c、三条街各 kbXc，河牌对手下注 1600，轮到我们（BB）决策。
-    CHECK(texas::buildSlumbotState("b200c/kb400c/kb800c/kb1600", "Qs", "8h",
+    // 翻前 b200c、三条街各 kbXc，河牌对手下注 1400，轮到我们（BB）决策。
+    // R70：对手的下注必须落在固定 5 档上（pot=2800、need=0 ⇒ 档位
+    // {1400, 2100, 2800, 4200, 5600}），1600 这种金额已不再可表达。
+    CHECK(texas::buildSlumbotState("b200c/kb400c/kb800c/kb1400", "Qs", "8h",
                                    {"Kd", "7c", "2s", "9d", "3h"}, /*clientPos=*/0, rng, st));
     CHECK(st.boardN == 5);
     CHECK(st.toAct == 1);
@@ -1051,7 +1056,7 @@ void testRangeSearch() {
     const int on = texas::legalMoves(last.pre, olm);
     for (int i = 0; i < on; ++i) {
         if (olm[i].slot < texas::kSlotSize0) continue;
-        if (1600 >= int(olm[i].mv.to) && 1600 <= olm[i].toHi) last.slot = olm[i].slot;
+        if (1400 == int(olm[i].mv.to)) last.slot = olm[i].slot;  // 固定档：精确匹配
     }
     last.valid = (last.slot >= 0);
     CHECK(last.valid);
@@ -1244,7 +1249,7 @@ void testSlumbotLastOpp() {
     CHECK(int(lastOpp.pre.toAct) == 0);
     CHECK(lastSelf.pre.street == texas::ST_FLOP);     // 我们最近决策 = 翻牌过牌
     CHECK(int(lastSelf.pre.toAct) == 1);
-    CHECK(lastSelf.slot == texas::kSlotCheckCall);
+    CHECK(texas::isCheckCallSlot(lastSelf.slot));
     // 我们还没行动过：只有对手决策。
     CHECK(texas::slumbotLastDecisions("b200", "Qs", "8h", {}, /*clientPos=*/0, rng, lastOpp,
                                       lastSelf));
@@ -1290,10 +1295,14 @@ void testAllinAdjusted() {
 
 // ---------------------------------------------------------------- 任意金额
 
-// ACPC 的规则是"任何不小于最小加注的整数金额"。这一节钉住三件事：
-//   1) 引擎接受任意合法整数（不是几个预设档位）；
-//   2) 尺寸带首尾相接铺满整个合法区间，不重不漏；
-//   3) 带内落点连续，任意整数都可能被取到。
+// R70：动作空间改成论文的 nb=9（fold / check / call / 5 档固定加注 / all-in）。
+// 这一节钉住的是**新**语义：
+//   1) 5 档是固定金额（callTo + f×(pot+need)，f ∈ {0.5,0.75,1,1.5,2}），
+//      单点、严格单调、落在 [minRaiseTo, maxRaiseTo)；
+//   2) 全下单独占一槽（to == toHi == maxRaiseTo）；
+//   3) need>0 出 fold+call，need==0 只出 check（没有 fold）；
+//   4) 槽位号 == 动作张量列号（逐位一致）。
+// 底层规则引擎仍然接受任意合法整数金额（ACPC 口径），只是**策略**只能选这 5 档。
 void testAnyAmount() {
     section("任意下注金额");
 
@@ -1351,54 +1360,65 @@ void testAnyAmount() {
     CHECK(texas::makeRaise(s, texas::kStartingStack).kind == texas::MK_ALLIN);
     CHECK(texas::makeRaise(s, texas::kStartingStack + 500).kind == texas::MK_ALLIN);
 
-    // 5) 尺寸带：首尾相接、铺满 [最小加注, 全下)，槽位唯一
+    // 5) R70 固定 5 档：单点金额、严格单调、落在 [最小加注, 全下)，
+    //    全下单独占一槽。
     {
         texas::LegalMove lm[texas::kNumActions];
         const int n = texas::legalMoves(s, lm);
         CHECK(n <= texas::kNumActions);
 
         bool slotUsed[texas::kNumActions] = {false};
-        int bands = 0;
-        int prevHi = -1;
+        int sizes = 0;
+        int prevTo = -1;
+        const int lo = texas::minRaiseTo(s);
+        const int hi = texas::maxRaiseTo(s);
+        int allInTo = -1;
         for (int i = 0; i < n; ++i) {
             CHECK(!slotUsed[lm[i].slot]);
             slotUsed[lm[i].slot] = true;
-            if (lm[i].mv.kind != texas::MK_RAISE) continue;
-            if (bands == 0) {
-                CHECK(lm[i].mv.to == texas::minRaiseTo(s));
-            } else {
-                CHECK(lm[i].mv.to == prevHi + 1);  // 不重不漏
+            if (lm[i].slot == texas::kSlotAllIn) {
+                allInTo = int(lm[i].mv.to);
+                CHECK(lm[i].mv.kind == texas::MK_ALLIN);
+                CHECK(int(lm[i].mv.to) == lm[i].toHi);  // all-in：to == toHi
+                CHECK(allInTo == hi);                   // 全下额 == maxRaiseTo
+                continue;
             }
-            CHECK(lm[i].toHi >= lm[i].mv.to);
-            prevHi = lm[i].toHi;
-            ++bands;
+            if (lm[i].slot < texas::kSlotSize0) continue;
+            CHECK(lm[i].mv.kind == texas::MK_RAISE);
+            CHECK(int(lm[i].mv.to) == lm[i].toHi);  // 固定单点：to == toHi
+            CHECK(int(lm[i].mv.to) >= lo);          // >= 最小加注
+            CHECK(int(lm[i].mv.to) < hi);           // < 全下额（全下归 all-in 槽）
+            CHECK(int(lm[i].mv.to) > prevTo);       // 严格单调递增
+            prevTo = int(lm[i].mv.to);
+            ++sizes;
         }
-        CHECK(bands > 1);
-        CHECK(bands <= texas::kMaxSizes);
-        CHECK(prevHi == texas::maxRaiseTo(s) - 1);  // 带只到全下前一档
+        CHECK(sizes > 0);
+        CHECK(sizes <= texas::kMaxSizes);
+        CHECK(allInTo == hi);
     }
 
-    // 6) 一个决策点上"可达金额"是连续的，不是有限几个档位
+    // 6) 可达金额 = 固定档位集合（不再是连续区间）。
+    //    翻前首个决策必须是 {200,250,300,400,500}：
+    //    pot=150, need=50, callTo=100, unit=pot+need=200
+    //    => 100 + {0.5,0.75,1,1.5,2}×200 = {200,250,300,400,500}
     {
         texas::LegalMove lm[texas::kNumActions];
         const int n = texas::legalMoves(s, lm);
-        std::set<int> reach;
-        int bands = 0;
+        std::set<int> sizesTo;
         for (int i = 0; i < n; ++i) {
-            if (lm[i].mv.kind != texas::MK_RAISE) continue;
-            ++bands;
-            for (int k = 0; k <= 400; ++k) {
-                reach.insert(texas::amountInBand(int(lm[i].mv.to), lm[i].toHi, double(k) / 400.0));
-            }
+            if (lm[i].slot < texas::kSlotSize0 || lm[i].slot >= texas::kSlotAllIn) continue;
+            sizesTo.insert(int(lm[i].mv.to));
+            // 落点唯一：同一档 toHi == to，amountInBand 退化为恒等。
+            CHECK(texas::amountInBand(int(lm[i].mv.to), lm[i].toHi, 0.37) ==
+                  int(lm[i].mv.to));
         }
-        CHECK(bands >= 10);            // 旧版只有 5 个固定档
-        CHECK(reach.size() > 1000);    // 旧版这里最多 5 个金额
-        CHECK(reach.count(1234) == 1);  // 随手一个数都能打出来
-        CHECK(reach.count(2 * texas::kBigBlind) == 1);
-        CHECK(reach.count(texas::kStartingStack - 1) == 1);
+        const int expect[5] = {200, 250, 300, 400, 500};
+        CHECK(sizesTo.size() == 5);
+        for (int i = 0; i < 5; ++i) CHECK(sizesTo.count(expect[i]) == 1);
+        CHECK(sizesTo.count(1234) == 0);  // 不再有"任意金额"这一说
     }
 
-    // 7) 带内落点：单调、端点可达、能取到几千个不同金额
+    // 7) amountInBand：单调性保留；lo==hi 时退化为恒等（固定 5 档的落点）。
     {
         const int lo = 500;
         const int hi = 5000;
@@ -1419,6 +1439,117 @@ void testAnyAmount() {
         CHECK(vals.size() > 3000);  // 上限 4501 个整数，覆盖了大部分
         CHECK(vals.count(lo) == 1);
         CHECK(vals.count(hi) == 1);
+        // R70：尺寸槽 toHi == to，amountInBand 必须是恒等映射。
+        CHECK(texas::amountInBand(300, 300, 0.0) == 300);
+        CHECK(texas::amountInBand(300, 300, 0.5) == 300);
+        CHECK(texas::amountInBand(300, 300, 1.0) == 300);
+    }
+
+    // 8) need>0 时 fold + call 同时出现；need==0 时**只有 check**（不出 fold）。
+    {
+        texas::HUState g = s;
+        texas::LegalMove lm[texas::kNumActions];
+        int n = texas::legalMoves(g, lm);
+        int nFold = 0, nCheck = 0, nCall = 0, nAllIn = 0;
+        for (int i = 0; i < n; ++i) {
+            if (lm[i].slot == texas::kSlotFold) ++nFold;
+            else if (lm[i].slot == texas::kSlotCheck) ++nCheck;
+            else if (lm[i].slot == texas::kSlotCall) ++nCall;
+            else if (lm[i].slot == texas::kSlotAllIn) ++nAllIn;
+        }
+        CHECK(texas::toCall(g, g.toAct) > 0);
+        CHECK(nFold == 1);
+        CHECK(nCall == 1);
+        CHECK(nCheck == 0);   // 有注可跟时不出 check
+        CHECK(nAllIn == 1);
+
+        // 小盲跟注后：大盲无注可跟 => 只有 check，没有 fold、没有 call。
+        texas::Move call{};
+        for (int i = 0; i < n; ++i) {
+            if (lm[i].slot == texas::kSlotCall) call = lm[i].mv;
+        }
+        CHECK(call.kind == texas::MK_CALL);
+        texas::applyMove(g, call, rng);
+        n = texas::legalMoves(g, lm);
+        int f2 = 0, c2 = 0, k2 = 0;
+        for (int i = 0; i < n; ++i) {
+            if (lm[i].slot == texas::kSlotFold) ++f2;
+            else if (lm[i].slot == texas::kSlotCheck) ++k2;
+            else if (lm[i].slot == texas::kSlotCall) ++c2;
+        }
+        CHECK(texas::toCall(g, g.toAct) == 0);
+        CHECK(k2 == 1);
+        CHECK(f2 == 0);  // 无注可跟时不发弃牌
+        CHECK(c2 == 0);
+    }
+
+    // 9) 槽位号 == 动作张量列号（逐位一致）。
+    {
+        CHECK(texas::kNumActions == 9);
+        CHECK(texas::kSlotFold == 0);
+        CHECK(texas::kSlotCheck == 1);
+        CHECK(texas::kSlotCall == 2);
+        CHECK(texas::kSlotSize0 == 3);
+        CHECK(texas::kSlotAllIn == 8);
+        CHECK(texas::kSlotSize0 + texas::kMaxSizes == texas::kSlotAllIn);
+        // isCheckCallSlot 同时覆盖 check 与 call（旧的合并槽已拆开）。
+        CHECK(texas::isCheckCallSlot(texas::kSlotCheck));
+        CHECK(texas::isCheckCallSlot(texas::kSlotCall));
+        CHECK(!texas::isCheckCallSlot(texas::kSlotFold));
+        CHECK(!texas::isCheckCallSlot(texas::kSlotSize0));
+        CHECK(!texas::isCheckCallSlot(texas::kSlotAllIn));
+        CHECK(texas::slotKind3(texas::kSlotFold) == 0);
+        CHECK(texas::slotKind3(texas::kSlotCheck) == 1);
+        CHECK(texas::slotKind3(texas::kSlotCall) == 1);
+        CHECK(texas::slotKind3(texas::kSlotSize0) == 2);
+        CHECK(texas::slotKind3(texas::kSlotAllIn) == 2);
+
+        texas::LegalMove lm[texas::kNumActions];
+        const int n = texas::legalMoves(s, lm);
+        std::set<int> slots;
+        for (int i = 0; i < n; ++i) {
+            CHECK(lm[i].slot >= 0 && lm[i].slot < texas::kNumActions);
+            slots.insert(lm[i].slot);
+        }
+        CHECK(slots.size() == 8);  // need>0：fold + call + 5 档 + all-in
+        CHECK(slots.count(texas::kSlotFold) == 1);
+        CHECK(slots.count(texas::kSlotCall) == 1);
+        CHECK(slots.count(texas::kSlotCheck) == 0);
+        CHECK(slots.count(texas::kSlotAllIn) == 1);
+        for (int i = 0; i < texas::kMaxSizes; ++i) {
+            CHECK(slots.count(texas::slotOfSize(i)) == 1);
+        }
+
+        // 动作张量的合法掩码行（行 3）与 legalMoves 的槽位**逐位一致**。
+        // 开局无历史时掩码写在街 0 的通道 0。
+        texas::Obs obs0;
+        texas::encodeObservation(s, obs0, 16);
+        std::set<int> maskCols;
+        for (int c = 0; c < 9; ++c) {
+            if (obs0.actT[0 * 36 + 3 * 9 + static_cast<size_t>(c)] > 0.5f) maskCols.insert(c);
+        }
+        CHECK(maskCols == slots);
+    }
+
+    // 10) 历史动作张量：翻前的"1 倍底池加注"必须写到第 5 列（3+2），
+    //     而不是旧口径（delta/pot）下的 1.5 档（第 6 列）。
+    {
+        texas::HUState g = s;
+        texas::LegalMove lm[texas::kNumActions];
+        const int n = texas::legalMoves(g, lm);
+        texas::Move pot3{};
+        for (int i = 0; i < n; ++i) {
+            if (lm[i].slot == texas::slotOfSize(2)) pot3 = lm[i].mv;  // f = 1.0 档
+        }
+        CHECK(pot3.kind == texas::MK_RAISE);
+        CHECK(int(pot3.to) == 300);
+        texas::applyMove(g, pot3, rng);
+        texas::Obs obs;
+        texas::encodeObservation(g, obs, 16);
+        // 街 0、通道 0、座位 0 行 -> 下标 = 0*36 + 0*9 + 列
+        CHECK(obs.actT[0 * 36 + 0 * 9 + 5] > 0.5f);  // 第 5 列（3+2，f=1.0）
+        CHECK(obs.actT[0 * 36 + 0 * 9 + 6] < 0.5f);  // 不是第 6 列（旧口径的 1.5 档）
+        CHECK(obs.actT[0 * 36 + 0 * 9 + 3] < 0.5f);
     }
 
     // 8) 胜率机器人的动作也始终合法（它会打任意金额，且比规则机器人更爱加注）
@@ -2835,7 +2966,9 @@ void testBlueprint() {
                 const int n = legalAbstract(s, kDefaultRaiseCap, am);
                 for (int i = 0; i < n; ++i) {
                     if (am[i].id == AB_CHECK_CALL)
-                        CHECK(target[kSlotCheckCall] >= abs[AB_CHECK_CALL] - 1e-4f);
+                        // R70：check 与 call 分槽，抽象的 AB_CHECK_CALL 按局面落到其中一个。
+                        CHECK(target[kSlotCheck] + target[kSlotCall] >=
+                              abs[AB_CHECK_CALL] - 1e-4f);
                 }
                 const Move mv = sampleBlueprintMove(s, tab, kDefaultBuckets, kDefaultRaiseCap,
                                                     rng, 1.0f);

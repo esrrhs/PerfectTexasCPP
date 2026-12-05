@@ -589,7 +589,7 @@ SlumbotResult playSlumbot(const nn::Actor actors[2], const SlumbotConfig& cfg) {
                     // 能过牌就过，否则弃牌
                     pick = 0;
                     for (int i = 0; i < n; ++i) {
-                        if (lm[i].slot == kSlotCheckCall) {
+                        if (isCheckCallSlot(lm[i].slot)) {
                             pick = i;
                             break;
                         }

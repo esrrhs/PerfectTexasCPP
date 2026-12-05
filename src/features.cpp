@@ -32,14 +32,21 @@ namespace {
 
 constexpr int kActChPerStreet = 6;
 
-// 动作在 9 档列上的落点：fold/check/call 固定；加注按 delta/potBefore
+// 动作在 9 档列上的落点：fold/check/call 固定；加注按
+//   ratio = (delta - needBefore) / (potBefore + needBefore)
 // 最近邻映射进 {0.5,0.75,1,1.5,2}；全下单列。
-int actOptionOf(MoveKind kind, int delta, int potBefore, bool allin) {
+//
+// R70：这条公式与 hu.cpp::paperRaiseTos 的生成公式严格互逆——
+//   delta = need + f*(pot+need)  ⇒  ratio = f
+// 所以「槽位号 = 动作张量列号 = 历史编码档位」三者同源。
+// 旧口径（delta/potBefore）在面对下注时会把 1 倍底池的加注错记成 1.5 档。
+int actOptionOf(MoveKind kind, int delta, int potBefore, bool allin, int needBefore) {
     if (kind == MK_FOLD) return 0;
     if (kind == MK_CHECK) return 1;
     if (kind == MK_CALL) return 2;
     if (allin) return 8;
-    const double ratio = (potBefore > 0) ? double(delta) / double(potBefore) : 0.0;
+    const double unit = double(potBefore) + double(needBefore);
+    const double ratio = (unit > 0.0) ? (double(delta) - double(needBefore)) / unit : 0.0;
     static constexpr double kCols[5] = {0.5, 0.75, 1.0, 1.5, 2.0};
     int best = 3;
     double bestd = 1e30;
@@ -96,8 +103,8 @@ void encodeAhTensors(const HUState& s, Obs& o) {
     for (int i = 0; i < s.histLen && i < kMaxHist; ++i) {
         const HistEntry& e = s.hist[i];
         const int delta = int(e.potAfter) - prevPot;
-        cells[nCells].option =
-            actOptionOf(static_cast<MoveKind>(e.kind), delta, prevPot, e.kind == MK_ALLIN);
+        cells[nCells].option = actOptionOf(static_cast<MoveKind>(e.kind), delta, prevPot,
+                                           e.kind == MK_ALLIN, int(e.needBefore));
         cells[nCells].seat = e.seat;
         cells[nCells].street = e.street;
         ++nCells;
@@ -126,20 +133,11 @@ void encodeAhTensors(const HUState& s, Obs& o) {
                 o.actT.data() + (st * kActChPerStreet + legalSlot) * 36 + 3 * 9;
             for (int i = 0; i < nLm; ++i) {
                 const LegalMove& lm = lms[i];
-                int opt = -1;
-                if (lm.mv.kind == MK_FOLD) {
-                    opt = 0;
-                } else if (lm.mv.kind == MK_CHECK) {
-                    opt = 1;
-                } else if (lm.mv.kind == MK_CALL) {
-                    opt = 2;
-                } else if (lm.mv.kind == MK_ALLIN) {
-                    opt = 8;
-                } else {
-                    const int delta = lm.mv.to - int(s.contrib[s.toAct]);
-                    opt = actOptionOf(MK_RAISE, delta, s.pot(), false);
-                }
-                if (opt >= 0) legalRow[opt] = 1.0f;
+                // R70：合法掩码**直接用槽位号**。槽位号与动作张量列号是同一套
+                // 编号（fold=0/check=1/call=2/sizes=3..7/allin=8），所以这里
+                // 不再二次映射——否则「策略头的槽」与「张量的列」会各说各话。
+                const int opt = lm.slot;
+                if (opt >= 0 && opt < kActOptions) legalRow[opt] = 1.0f;
             }
         }
         lo = hi;

@@ -30,7 +30,9 @@ struct Config {
     // 相关 0.85、RMSE 0.20（回报标准差 0.34）。线上每轮只有约 2000 条样本，
     // 过拟合正是价值基线吵（c≈0.2~0.4）的直接原因。
     float criticWeightDecay = 0.0f;
-    float gamma = 1.0f;
+    // R70：论文（AlphaHoldem, AAAI-22）的折扣因子是 0.999，不是 1.0。
+    // γ=1 会把整手牌的回报当成无折扣目标，估值方差更大；这里按论文改默认值。
+    float gamma = 0.999f;
     float lambda = 0.95f;
     float targetKL = 0.03f;
     // 脚本教师蒸馏：把 teacherQ / temp 的 softmax 当作动作分布，对 actor

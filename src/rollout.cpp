@@ -8,6 +8,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "texas/ppo.hpp"
@@ -141,7 +142,7 @@ Move ruleAgentMoveWithJitter(const HUState& s, float jitter) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -207,7 +208,7 @@ Move proPreflopMoveWithJitter(const HUState& s, float jitter) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (lm[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(lm[i].slot)) {
                 out = lm[i].mv;
                 return true;
             }
@@ -323,6 +324,64 @@ const Snapshot* HistoricalPool::at(int tier, int index) const {
     return v[static_cast<size_t>(index)].get();
 }
 
+const Snapshot* HistoricalPool::memberAt(int i) const {
+    const int nr = static_cast<int>(recent.size());
+    if (i < 0) return nullptr;
+    if (i < nr) return recent[static_cast<size_t>(i)].get();
+    const int j = i - nr;
+    if (j < 0 || j >= static_cast<int>(archive.size())) return nullptr;
+    return archive[static_cast<size_t>(j)].get();
+}
+
+double HistoricalPool::eloAt(int i) const {
+    if (i < 0 || i >= static_cast<int>(elo.size())) return 1500.0;
+    return elo[static_cast<size_t>(i)];
+}
+
+std::vector<Snapshot*> HistoricalPool::uniqueMembers() const {
+    std::vector<Snapshot*> out;
+    std::set<const Snapshot*> seen;
+    out.reserve(recent.size() + archive.size());
+    for (const auto& s : recent) {
+        if (!s) continue;
+        if (seen.insert(s.get()).second) out.push_back(s.get());
+    }
+    for (const auto& s : archive) {
+        if (!s) continue;
+        if (seen.insert(s.get()).second) out.push_back(s.get());
+    }
+    return out;
+}
+
+void HistoricalPool::rebuildElo() {
+    elo.clear();
+    elo.reserve(recent.size() + archive.size());
+    for (const auto& s : recent) elo.push_back(s ? s->elo : 1500.0);
+    for (const auto& s : archive) elo.push_back(s ? s->elo : 1500.0);
+}
+
+void HistoricalPool::rebuildBest(int K) {
+    rebuildElo();
+    bestIdx.clear();
+    if (K <= 0) return;
+    const int n = static_cast<int>(elo.size());
+    if (n == 0) return;
+    std::vector<int> idx(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) idx[static_cast<size_t>(i)] = i;
+    // ELO 降序；同分按索引升序（稳定，便于复现）。
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int a, int b) { return elo[static_cast<size_t>(a)] > elo[static_cast<size_t>(b)]; });
+    // 一个快照只占一个名额（recent 与 archive 存的是同一批 shared_ptr，
+    // 不去重的话同一个快照会占掉前 K 的两个位置，等于被加权抽样）。
+    std::set<const Snapshot*> seen;
+    for (int i : idx) {
+        const Snapshot* p = memberAt(i);
+        if (p != nullptr && !seen.insert(p).second) continue;
+        bestIdx.push_back(i);
+        if (static_cast<int>(bestIdx.size()) >= K) break;
+    }
+}
+
 void HistoricalPool::push(const std::shared_ptr<Snapshot>& snap, int recentCap, int archiveCap) {
     if (!snap) return;
     recent.push_back(snap);
@@ -352,6 +411,8 @@ void HistoricalPool::push(const std::shared_ptr<Snapshot>& snap, int recentCap, 
     }
     if (archiveW.size() != archive.size()) archiveW.assign(archive.size(), 1.0);
     if (recentW.size() != recent.size()) recentW.assign(recent.size(), 1.0);
+    // ELO 缓存与前 K 名单跟着池子走（快照淘汰后名单要重建，否则会指向已死成员）。
+    rebuildBest(bestK);
 }
 
 namespace {
@@ -660,7 +721,7 @@ float rangeEquityFor(const HUState& now, int heroSeat, const RangeObs& last,
         // 密度当似然。抽样组合均匀，prior 近似均匀，所以密度本身即可当权重。
         const int st = int(last.pre.street);
         const int bN = (st == ST_PREFLOP) ? 0 : st + 2;
-        const int kind = last.slot == kSlotFold ? 0 : (last.slot == kSlotCheckCall ? 1 : 2);
+        const int kind = slotKind3(last.slot);
         for (int m = 0; m < M; ++m) {
             Card hh[2] = {h0[static_cast<size_t>(m)], h1[static_cast<size_t>(m)]};
             int hhI[2] = {int(hh[0]), int(hh[1])};
@@ -728,7 +789,7 @@ int slotOfMove(const HUState& s, const Move& mv) {
     }
     if (mv.kind == MK_CHECK || mv.kind == MK_CALL) {
         for (int i = 0; i < n; ++i) {
-            if (lm[i].slot == kSlotCheckCall) return lm[i].slot;
+            if (isCheckCallSlot(lm[i].slot)) return lm[i].slot;
         }
         return -1;
     }
@@ -868,7 +929,7 @@ std::vector<float> riverRangeFor(const HUState& now, int targetSeat, const Range
 
     // R64 M5-c：联合表路径（默认）—— 不需要 BC 模型
     if (gJointRange) {
-        const int kind = (last.slot == kSlotFold) ? 0 : (last.slot == kSlotCheckCall ? 1 : 2);
+        const int kind = slotKind3(last.slot);
         std::vector<std::pair<Card, Card>> pairs;
         pairs.reserve(combos.size());
         for (const auto& c : combos) pairs.emplace_back(c.c0, c.c1);
@@ -937,7 +998,7 @@ std::vector<float> turnRangeFor(const HUState& now, int targetSeat, const RangeO
 
     // R64 M5-c：联合表路径（默认）
     if (gJointRange) {
-        const int kind = (last.slot == kSlotFold) ? 0 : (last.slot == kSlotCheckCall ? 1 : 2);
+        const int kind = slotKind3(last.slot);
         std::vector<std::pair<Card, Card>> pairs;
         pairs.reserve(combos.size());
         for (const auto& c : combos) pairs.emplace_back(c.c0, c.c1);
@@ -1536,7 +1597,7 @@ Move proAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -1635,7 +1696,7 @@ Move solidAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -1734,7 +1795,7 @@ Move rangerAgentMove(const HUState& s, Rng& rng, float airShare) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -1842,7 +1903,7 @@ Move tightAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -1944,7 +2005,7 @@ Move trapperAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -2041,7 +2102,7 @@ Move sharkAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -2188,7 +2249,7 @@ Move spammerAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -2263,7 +2324,7 @@ Move folderAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -2346,7 +2407,7 @@ Move maniacAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -2440,7 +2501,7 @@ Move blufferAgentMove(const HUState& s, Rng& rng) {
 
     auto checkCall = [&](Move& out) {
         for (int i = 0; i < n; ++i) {
-            if (mv[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(mv[i].slot)) {
                 out = mv[i].mv;
                 return true;
             }
@@ -2638,33 +2699,48 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             const float r = u(rng) * wSum;
             if (r < wHist) {
                 oppRole = ROLE_SNAPSHOT;
-                // 抽哪个快照：archive 占 archiveProb。recent 管近期战术，
-                // archive 管远期记忆，两者都要有。
-                const bool wantArchive =
-                    !pool->archive.empty() &&
-                    (pool->recent.empty() || u(rng) < cfg.archiveProb);
-                const std::vector<std::shared_ptr<Snapshot>>& v =
-                    wantArchive ? pool->archive : pool->recent;
-                oppTier = wantArchive ? 1 : 0;
-                // R63 P0-4：联赛自动化开（且权重向量与池对齐）时按 PFSP 权重
-                // 轮盘抽快照（越输给谁越多打谁）；否则保持均匀抽样（旧口径）。
-                oppIdx = static_cast<int>(rng() % v.size());
-                if (cfg.snapshotWeighted) {
-                    const std::vector<double>& w =
-                        wantArchive ? pool->archiveW : pool->recentW;
-                    if (w.size() == v.size()) {
-                        double wsum = 0.0;
-                        for (double x : w) wsum += std::max(0.0, x);
-                        if (wsum > 0.0) {
-                            std::uniform_real_distribution<double> uw(0.0, 1.0);
-                            double rw = uw(rng) * wsum;
-                            for (size_t k = 0; k < w.size(); ++k) {
-                                const double p = std::max(0.0, w[k]);
-                                if (rw < p) {
-                                    oppIdx = static_cast<int>(k);
-                                    break;
+                // R70：论文 K-Best Self-Play（Algorithm 2）——对手从 **ELO 前 K 名**
+                // 里**均匀**抽样（论文没给抽样权重，PFSP 因此关闭）。
+                if (cfg.kBest > 0 && !pool->bestIdx.empty()) {
+                    const std::vector<int>& bi = pool->bestIdx;
+                    const int pick = bi[static_cast<size_t>(rng() % bi.size())];
+                    const int nr = static_cast<int>(pool->recent.size());
+                    if (pick < nr) {
+                        oppTier = 0;
+                        oppIdx = pick;
+                    } else {
+                        oppTier = 1;
+                        oppIdx = pick - nr;
+                    }
+                } else {
+                    // 旧路径：archive 占 archiveProb。recent 管近期战术，
+                    // archive 管远期记忆，两者都要有。
+                    const bool wantArchive =
+                        !pool->archive.empty() &&
+                        (pool->recent.empty() || u(rng) < cfg.archiveProb);
+                    const std::vector<std::shared_ptr<Snapshot>>& v =
+                        wantArchive ? pool->archive : pool->recent;
+                    oppTier = wantArchive ? 1 : 0;
+                    // R63 P0-4：联赛自动化开（且权重向量与池对齐）时按 PFSP 权重
+                    // 轮盘抽快照（越输给谁越多打谁）；否则保持均匀抽样（旧口径）。
+                    oppIdx = static_cast<int>(rng() % v.size());
+                    if (cfg.snapshotWeighted) {
+                        const std::vector<double>& w =
+                            wantArchive ? pool->archiveW : pool->recentW;
+                        if (w.size() == v.size()) {
+                            double wsum = 0.0;
+                            for (double x : w) wsum += std::max(0.0, x);
+                            if (wsum > 0.0) {
+                                std::uniform_real_distribution<double> uw(0.0, 1.0);
+                                double rw = uw(rng) * wsum;
+                                for (size_t k = 0; k < w.size(); ++k) {
+                                    const double p = std::max(0.0, w[k]);
+                                    if (rw < p) {
+                                        oppIdx = static_cast<int>(k);
+                                        break;
+                                    }
+                                    rw -= p;
                                 }
-                                rw -= p;
                             }
                         }
                     }
@@ -3075,7 +3151,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 if (cfg.badFoldFixProb > 0.0f && foldEq - oddsPre >= cfg.foldAuxMinRegret &&
                     uu(rng) < cfg.badFoldFixProb) {
                     for (const ActionOption& a : t.actions) {
-                        if (a.slot != kSlotCheckCall) continue;
+                        if (!isCheckCallSlot(a.slot)) continue;
                         float probsFix[kNumActions];
                         maskedSoftmaxTemp(pLogits + i * kNumActions, kNumActions, 1.0f, probsFix);
                         played = a.mv;
@@ -3109,7 +3185,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 // CE 由 learner 的 ruleCoef 项施加（main 把两个系数相加）。
                 if (cfg.foldAuxCoef > 0.0f && gap >= cfg.foldAuxMinRegret) {
                     for (const ActionOption& a : t.actions) {
-                        if (a.slot == kSlotCheckCall) {
+                        if (isCheckCallSlot(a.slot)) {
                             t.ruleSlot = a.slot;
                             ++stats.badFoldTargets;
                             break;

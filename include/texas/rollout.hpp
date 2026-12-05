@@ -62,6 +62,9 @@ struct Transition {
 struct Snapshot {
     nn::Actor actor[2];
     int update = 0;
+    // R70：论文 K-Best Self-Play 的 ELO 分（标准 Elo，K=16，scale=400）。
+    // 联赛的全池循环赛按配对结果更新它；--k-best K 按它挑前 K 个当对手。
+    double elo = 1500.0;
 };
 
 // 两级历史池，对应 PerfectDouCPP 的 HistoricalPool：
@@ -82,6 +85,14 @@ struct HistoricalPool {
     // push 会同步维护这两个向量（淘汰/瘦身时权重跟着走，新快照权重 1.0）。
     std::vector<double> recentW;
     std::vector<double> archiveW;
+    // R70：全池扁平视图（recent 在前、archive 在后）里的 ELO 分，以及按 ELO
+    // 降序的前 K 个成员下标（论文 Algorithm 2 的 K-Best 名单）。
+    // elo 是 recent/archive 顺序拼起来的**派生缓存**，由 rebuildElo() 刷新；
+    // bestIdx 由 rebuildBest(K) 生成（K<=0 表示不限制）。
+    std::vector<double> elo;
+    std::vector<int> bestIdx;
+    // K-Best 的 K（--k-best）。0 = 不启用名单（此时 bestIdx 为空，抽样退回全池均匀）。
+    int bestK = 0;
 
     bool empty() const { return recent.empty() && archive.empty(); }
     size_t size() const { return recent.size() + archive.size(); }
@@ -91,6 +102,19 @@ struct HistoricalPool {
 
     // 推入一个新快照并维护两个队列的容量。
     void push(const std::shared_ptr<Snapshot>& snap, int recentCap, int archiveCap);
+
+    // ---- R70：K-Best 全池视图 ----
+    // 全池成员数（recent + archive，**不去重**）。
+    int total() const { return static_cast<int>(recent.size() + archive.size()); }
+    // 扁平下标 -> 成员（0..recent.size()-1 是 recent，之后是 archive）。
+    const Snapshot* memberAt(int i) const;
+    double eloAt(int i) const;
+    // 全池**去重后**的快照列表：recent 与 archive 持有同一批 shared_ptr，
+    // 一个快照只能算一个联赛成员（否则它的 ELO 会被写两次、互相覆盖）。
+    std::vector<Snapshot*> uniqueMembers() const;
+    // 按各成员的 ELO 重建 elo 缓存 + 前 K 名单（K<=0 → 只清空 bestIdx）。
+    void rebuildElo();
+    void rebuildBest(int K);
 };
 
 struct ModelSet {
@@ -174,6 +198,9 @@ struct RolloutConfig {
     // 位置/筹码不变）。牌运成分在成对样本里抵消，降低优势估计的方差。
     bool duplicateDeals = false;
     float archiveProb = 0.30f;     // 抽历史对手时，抽 archive 而不是 recent 的比例
+    // R70：论文 K-Best Self-Play（Algorithm 2）。>0 时对手从**ELO 前 K 名**里
+    // 均匀抽样（PFSP 权重关闭）。0 = 关（沿用旧的 recent/archive 抽样）。
+    int kBest = 0;
     bool oracleReward = true;      // 开天眼稠密奖励
     float oracleCoef = 0.05f;
     // R12：对「明显坏弃」加软惩罚（只在训练期、双方底牌已知时算）。

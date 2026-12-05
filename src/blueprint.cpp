@@ -217,7 +217,11 @@ bool abstractToSlots(const HUState& s, const RegretTable& tab, int buckets, int 
         int slot = -1;
         switch (id) {
             case AB_FOLD: slot = kSlotFold; break;
-            case AB_CHECK_CALL: slot = kSlotCheckCall; break;
+            // R70：check 与 call 是两个不同的槽。抽象动作表本身不带局面参数，
+            // 但 abstractToSlots 有 s —— 按当前是否需要跟注分流。
+            case AB_CHECK_CALL:
+                slot = (toCall(s, s.toAct) > 0) ? kSlotCall : kSlotCheck;
+                break;
             case AB_ALLIN: slot = kSlotAllIn; break;
             default: slot = slotForAbstractRaise(s, am[i].mv.to); break;
         }

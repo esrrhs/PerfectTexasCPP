@@ -46,10 +46,14 @@ constexpr int kActionInput = 16;
 //     通道 = 街(4) × 该街最近 6 个动作槽（超出 6 个只留最近 6 个）
 //     行 = p1 动作 one-hot / p2 动作 one-hot / 两家动作之和 / 合法动作掩码
 //     列 = 论文的 9 档下注选项：fold, check, call, 0.5×, 0.75×, 1×, 1.5×,
-//          2× 池, all-in（我们的加注带按 delta/pot 最近邻映射进 3..7 列）
+//          2× 池, all-in
+//   R70：列号 == hu.hpp 的槽位号（fold=0 … allin=8）。历史加注按
+//     ratio = (delta - needBefore) / (potBefore + needBefore)
+//     最近邻映射进 3..7 列，与 paperRaiseTos 的生成公式严格互逆。
 constexpr int kCardTensor = 6 * 4 * 13;   // 312
 constexpr int kActTensor = 24 * 4 * 9;    // 864
 constexpr int kActOptions = 9;            // 论文的下注选项档数
+static_assert(kActOptions == kNumActions, "动作张量列数必须与动作槽数一致");
 
 struct Obs {
     std::array<float, kNodeInput> node{};

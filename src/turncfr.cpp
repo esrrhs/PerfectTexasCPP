@@ -786,7 +786,7 @@ bool turnCfrMove(const HUState& s, const TurnCfrConfig& cfg, Move& out,
         }
     } else if (mv.kind == MK_CHECK || mv.kind == MK_CALL) {
         for (int i = 0; i < n; ++i) {
-            if (lm[i].slot == kSlotCheckCall) {
+            if (isCheckCallSlot(lm[i].slot)) {
                 mv = lm[i].mv;
                 ok = true;
             }

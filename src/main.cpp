@@ -122,7 +122,8 @@ void usage() {
         "                     [--metric-baseline DIR] [--metric-h2h-hands N]\n"
         "                     [--metric-anchor-hands N] [--metric-hidden N] [--metric-lstm N]\n"
         "                     [--league-auto] [--league-rr-hands N] [--league-window N]\n"
-        "                     [--champion-prob F] [--league-beta F]\n"
+        "                     [--champion-prob F] [--league-beta F] [--k-best K]\n"
+        "                     [--conv-w1 N] [--conv-w2 N] [--conv-w3 N] [--gamma F]\n"
         "  perfecttexas eval  --resume DIR [--ensemble DIR]... [--vs rule|random|pro|search|solid|mix|self]\n"
         "                     [--hands N] [--seed N] [--policy-search N] [--range-search N]\n"
         "                     [--temp F] [--greedy]\n"
@@ -215,6 +216,14 @@ void usage() {
         "  --learner-bb-prob F 联赛局里学习座位坐 BB 的概率（默认 0.5；>0.5 给 BB 更多样本）\n"
         "  --duplicate-deals 相邻两局同牌打对调座位（降低牌运方差；偶数局成对）\n"
         "  --archive-ratio F 抽历史对手时用归档快照的比例（默认 0.30）\n"
+        "  --k-best K       论文 K-Best Self-Play：对手从 ELO 前 K 名里**均匀**抽样\n"
+        "                  （默认 8；>0 时关闭 PFSP 权重，--league-auto 跑全池循环赛\n"
+        "                   更新 ELO，K=16 / scale=400）\n"
+        "  --league-rr-hands N  循环赛每对成员的手数（默认 200，配对发牌）\n"
+        "  --conv-w1/2/3 N  ahNet 的 Conv 通道数（论文 8.6M 网络用 96/192/384）\n"
+        "  --gamma F        PPO 折扣因子（默认 0.999，论文口径）\n"
+        "  --trinal-clip F  Trinal-Clip 的 delta1（论文 3；0 = 关）\n"
+        "  --value-clip     价值目标截断到双方已投入筹码（论文 L^tcv）\n"
         "  --recent N      历史池的滚动窗口容量（默认 8）\n"
         "  --archive N     历史池的归档容量，满了隔一个丢一个（默认 16）\n"
         "  --max-raises N  每街加注次数上限（默认 0 = 无上限，对齐 ACPC）\n"
@@ -317,6 +326,46 @@ void usage() {
         "  --policy fold|random  slumbot 的诊断策略（fold 的期望是 -75 筹码/手）\n");
 }
 
+// R70：动作空间版本标记。
+//
+// 19 槽 -> 9 槽之后，**参数形状完全没变**（动作数只体现在 logits 的维度上，
+// 不在任何参数张量的形状里），所以旧检查点会被"严格加载成功"并静默产出垃圾
+// 策略。存盘时写一份 meta 标记动作空间，加载前核对；核对不过就**显式拒绝**，
+// 不允许"加载成功但策略是垃圾"。
+constexpr const char* kActionSpaceMetaFile = "meta.txt";
+
+void writeActionSpaceMeta(const std::string& dir) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    std::FILE* f = std::fopen((dir + "/" + kActionSpaceMetaFile).c_str(), "w");
+    if (!f) return;
+    std::fprintf(f, "action_space=%d\n", texas::kNumActions);
+    std::fclose(f);
+}
+
+// false = 该目录的检查点不是当前动作空间的（旧 19 槽检查点已作废）。
+bool checkActionSpaceMeta(const std::string& dir) {
+    const std::string path = dir + "/" + kActionSpaceMetaFile;
+    if (!std::filesystem::exists(path)) {
+        std::printf("!! %s: 检查点没有动作空间版本标记 —— 动作空间不兼容"
+                    "（19 槽旧检查点已作废）\n", dir.c_str());
+        return false;
+    }
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return false;
+    char line[128] = {0};
+    const bool read = std::fgets(line, sizeof line, f) != nullptr;
+    std::fclose(f);
+    const char* p = read ? std::strstr(line, "action_space=") : nullptr;
+    const int n = p ? std::atoi(p + 13) : -1;
+    if (n != texas::kNumActions) {
+        std::printf("!! %s: 动作空间不兼容（检查点 action_space=%d，当前实现 kNumActions=%d）\n",
+                    dir.c_str(), n, texas::kNumActions);
+        return false;
+    }
+    return true;
+}
+
 void saveModels(const texas::nn::Actor* actors, const texas::nn::Critic* critics,
                 const std::string& dir) {
     std::error_code ec;
@@ -325,10 +374,12 @@ void saveModels(const texas::nn::Actor* actors, const texas::nn::Critic* critics
         actors[s]->saveTo(dir + "/actor" + std::to_string(s) + ".pt");
         critics[s]->saveTo(dir + "/critic" + std::to_string(s) + ".pt");
     }
+    writeActionSpaceMeta(dir);
 }
 
 bool loadModels(texas::nn::Actor* actors, texas::nn::Critic* critics, const std::string& dir) {
     if (!std::filesystem::exists(dir + "/actor0.pt")) return false;
+    if (!checkActionSpaceMeta(dir)) return false;
     bool ok = true;
     for (int s = 0; s < 2; ++s) {
         ok = actors[s]->loadFrom(dir + "/actor" + std::to_string(s) + ".pt") && ok;
@@ -340,6 +391,7 @@ bool loadModels(texas::nn::Actor* actors, texas::nn::Critic* critics, const std:
 // 只加载 actor（动作级集成的额外成员不需要 critic）。
 bool loadActors(texas::nn::Actor* actors, const std::string& dir) {
     if (!std::filesystem::exists(dir + "/actor0.pt")) return false;
+    if (!checkActionSpaceMeta(dir)) return false;
     bool ok = true;
     for (int s = 0; s < 2; ++s) {
         ok = actors[s]->loadFrom(dir + "/actor" + std::to_string(s) + ".pt") && ok;
@@ -419,6 +471,12 @@ int cmdBenchDevice(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     std::printf("torch %s | cpu_threads=%d | cuda=%d | mps=%d\n", TORCH_VERSION,
                 torch::get_num_threads(), int(torch::cuda::is_available()),
                 int(torch::mps::is_available()));
@@ -543,6 +601,12 @@ int cmdTrain(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     // R63 P0-1：AlphaHoldem 双 ConvNet 表征（取代 LSTM 序列支路）。
     mc.ahNet = hasFlag(argc, argv, "--ah-net");
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
@@ -569,8 +633,9 @@ int cmdTrain(int argc, char** argv) {
         }
     }
     if (mc.ahNet && sharedActor) {
-        std::printf("!! --ah-net 暂不支持 --shared-actor\n");
-        return 1;
+        // R66 论文对齐：伪孪生共享 actor。ah-net 的 batch 已含 cardT/actT，
+        // 共享分支 updateActorOnly 与座位无关；冒烟 + 单测验证后再放开。
+        std::printf("shared actor: ah-net 伪孪生模式（SB/BB 共用一套参数）\n");
     }
     if (mc.ahNet) {
         if (argDouble(argc, argv, "--teacher-coef", 0.0) > 0.0 ||
@@ -592,6 +657,15 @@ int cmdTrain(int argc, char** argv) {
     }
 
     if (!resumeDir.empty()) {
+        // R70：19 槽旧检查点与 9 槽实现**参数形状完全相同**（动作数只体现在
+        // logits 维度上），严格加载会"成功"并静默产出垃圾策略。核对动作空间
+        // 版本标记，不过就**显式拒绝**续训。
+        if (!checkActionSpaceMeta(resumeDir)) {
+            std::printf("!! resume 拒绝：%s 的检查点动作空间不兼容"
+                        "（R70 只允许 9 槽检查点续训，19 槽旧检查点一律作废）\n",
+                        resumeDir.c_str());
+            return 1;
+        }
         if (loadModels(models.actor, models.critic, resumeDir)) {
             std::printf("resumed from %s\n", resumeDir.c_str());
         } else {
@@ -612,6 +686,17 @@ int cmdTrain(int argc, char** argv) {
         }
         models.actor[1] = models.actor[0];
         std::printf("shared actor: SB/BB 共用一套参数（初始化 = 两座位平均）\n");
+    }
+
+    // R70：打印实际参数量。论文是 8.6M（1.8M conv + 6.8M FC），这一行是
+    // "确实是论文规模"的硬证据（P0 门禁要求 actor params: 8629814）。
+    {
+        long long actorParams = 0;
+        for (const auto& p : models.actor[0]->parameters()) actorParams += p.numel();
+        long long criticParams = 0;
+        for (const auto& p : models.critic[0]->parameters()) criticParams += p.numel();
+        std::printf("  actor params: %lld | critic params: %lld | kNumActions=%d\n",
+                    actorParams, criticParams, texas::kNumActions);
     }
 
     // 冻结对手：训练 best response 时，每局随机把这个检查点放到一个座位。
@@ -679,6 +764,9 @@ int cmdTrain(int argc, char** argv) {
     const float entropyFinal =
         static_cast<float>(argDouble(argc, argv, "--entropy-final", pcfg.entCoef));
     pcfg.epochs = argInt(argc, argv, "--epochs", 4);
+    // R70：折扣因子。论文 gamma=0.999（ppo.hpp 的默认值），命令可显式覆盖。
+    pcfg.gamma = static_cast<float>(argDouble(argc, argv, "--gamma", pcfg.gamma));
+    pcfg.lambda = static_cast<float>(argDouble(argc, argv, "--gae-lambda", pcfg.lambda));
     // minibatch 默认值：CPU 128（历史配方）；设备上 512（bench-device 实测
     // MPS 在 batch 512 的每样本训练吞吐约为 128 的 2 倍，同时保留足够多的
     // 优化步数；更大的 1024/2048 吞吐更高，但会改变 PPO 的更新节奏）。
@@ -729,10 +817,13 @@ int cmdTrain(int argc, char** argv) {
     // （metric 最优检查点）作为一类额外联赛对手入池。吞吐止损：间隔评估的
     // 总手数由 --league-rr-hands 控制，默认每成员 500 手。
     const bool leagueAuto = hasFlag(argc, argv, "--league-auto");
-    const int leagueRrHands = argInt(argc, argv, "--league-rr-hands", 500);
+    // R70：全池循环赛，每对成员的手数（论文口径默认 200）。
+    const int leagueRrHands = argInt(argc, argv, "--league-rr-hands", 200);
     const int leagueWindow = argInt(argc, argv, "--league-window", 8);
     const float championProb = static_cast<float>(argDouble(argc, argv, "--champion-prob", 0.10));
     const float leagueBeta = static_cast<float>(argDouble(argc, argv, "--league-beta", 4.0));
+    // R70：论文 K-Best Self-Play（Algorithm 2）——对手从 ELO 前 K 名里均匀抽。
+    const int kBest = argInt(argc, argv, "--k-best", 8);
 
     // 状态条件信任域的冻结基座（只读、eval、不与 learner 共享参数）。
     texas::nn::Actor anchorActor[2];
@@ -843,9 +934,14 @@ int cmdTrain(int argc, char** argv) {
     };
 
     texas::HistoricalPool pool;
+    // R70：当前策略自己的 ELO（联赛里它也是一名成员；新快照继承这个分）。
+    double mainElo = 1500.0;
     texas::RolloutConfig rcfg;
     rcfg.games = games;
-    rcfg.historicalProb = static_cast<float>(argDouble(argc, argv, "--league", 0.30));
+    // R70：--historical-prob 是论文口径的正式名（"一局里对手是历史快照的概率"），
+    // --league 保留为旧别名，两者是同一个量。
+    rcfg.historicalProb = static_cast<float>(
+        argDouble(argc, argv, "--historical-prob", argDouble(argc, argv, "--league", 0.30)));
     rcfg.ruleProb = static_cast<float>(argDouble(argc, argv, "--rule-prob", 0.15));
     rcfg.randomProb = static_cast<float>(argDouble(argc, argv, "--random-prob", 0.05));
     rcfg.proProb = static_cast<float>(argDouble(argc, argv, "--pro-prob", 0.0));
@@ -963,9 +1059,15 @@ int cmdTrain(int argc, char** argv) {
     // R63 P0-4：联赛自动化开 PFSP 快照权重轮盘（champion 的入池在首个 best
     // 诞生时挂进 rcfg.extraOpponents，见 eval 块）。
     if (leagueAuto) {
-        rcfg.snapshotWeighted = true;
-        std::printf("league auto: PFSP 快照权重（beta=%.1f）| 循环赛 %d 手/成员 | 窗口 %d | champion-prob %.2f\n",
-                    leagueBeta, leagueRrHands, leagueWindow, championProb);
+        // R70：K-Best 启用时**关闭 PFSP**（论文没给抽样权重，按 ELO 前 K 均匀抽）。
+        rcfg.snapshotWeighted = (kBest <= 0);
+        rcfg.kBest = kBest;
+        pool.bestK = kBest;
+        std::printf("league auto: 全池 round-robin（ELO K=16 scale=400）| 每对 %d 手 | K-Best=%d"
+                    " | 抽样=%s | 窗口 %d | champion-prob %.2f | PFSP beta=%.1f%s\n",
+                    leagueRrHands, kBest, rcfg.snapshotWeighted ? "PFSP" : "ELO 前 K 均匀",
+                    leagueWindow, championProb, leagueBeta,
+                    rcfg.snapshotWeighted ? "" : "（K-Best 模式下 PFSP 不启用）");
     }
     // 专家迭代用河牌搜索标签，与脚本教师共用同一条蒸馏损失。打开专家时
     // 脚本教师整体关掉（含翻前），这样实验里只有"搜索改进"这一个标签来源，
@@ -1020,9 +1122,19 @@ int cmdTrain(int argc, char** argv) {
         std::printf("  search opponent: prob=%.3f samples=%d（河牌范围条件化搜索，近似 BR）\n",
                     rcfg.searchOppProb, rcfg.searchOppSamples);
     }
-    std::printf("  hidden=%lld lstm=%lld | device=%s | games/update=%d | workers=%d\n",
+    std::printf("  hidden=%lld lstm=%lld | conv=%lld/%lld/%lld | ahNet=%d | device=%s"
+                " | games/update=%d | workers=%d\n",
                 static_cast<long long>(mc.hidden), static_cast<long long>(mc.lstmHidden),
-                deviceName(device), games, workers);
+                static_cast<long long>(mc.convWidth1), static_cast<long long>(mc.convWidth2),
+                static_cast<long long>(mc.convWidth3), mc.ahNet ? 1 : 0, deviceName(device),
+                games, workers);
+    // R70：PPO 超参回显（论文口径：gamma 0.999 / lambda 0.95 / clip 0.2 /
+    // Trinal-Clip delta1=3 / Adam 3e-4 / 熵 0 / value-clip）。P0 门禁按这些值核对。
+    std::printf("  PPO: lr=%g clip=%g gamma=%g lambda=%g trinalDelta1=%g valueClip=%d"
+                " entropy=%g minibatch=%d epochs=%d\n",
+                double(pcfg.lr), double(pcfg.clip), double(pcfg.gamma), double(pcfg.lambda),
+                double(pcfg.trinalDelta1), pcfg.valueClip ? 1 : 0, double(pcfg.entCoef),
+                pcfg.minibatch, pcfg.epochs);
     if (rcfg.teacher) {
         std::printf("  teacher: coef=%.2f temp=%.3f prob=%.2f samples=%d styles=%d decay=%d\n",
                     pcfg.teacherCoef, pcfg.teacherTemp, rcfg.teacherProb, rcfg.teacherSamples,
@@ -1445,33 +1557,76 @@ int cmdTrain(int argc, char** argv) {
                 std::fflush(stdout);
             }
 
-            // ---- R63 P0-4：联赛自动化（循环赛 → PFSP 快照权重）----
-            // 只测 recent 的最近 window 个成员（新快照 push 之后不属于本窗口）。
-            // x = 每手 BB；w = exp(-beta·x)（越输越多打），clamp 防单点爆炸。
-            if (leagueAuto && static_cast<int>(pool.recent.size()) > 0) {
-                const int K =
-                    std::min<int>(leagueWindow, static_cast<int>(pool.recent.size()));
-                const int startIdx = static_cast<int>(pool.recent.size()) - K;
-                if (static_cast<int>(pool.recentW.size()) < static_cast<int>(pool.recent.size())) {
-                    pool.recentW.assign(pool.recent.size(), 1.0);
+            // ---- R63 P0-4 / R70：联赛自动化（全池 round-robin → ELO）----
+            // 论文 Algorithm 2：历史版本池按 ELO 选 K 个最优做对手。
+            // 这里跑**全池**循环赛（当前策略 + 池内全部快照，每对 leagueRrHands
+            // 手、配对发牌），按标准 ELO（K=16，scale=400）更新双方分数，
+            // 再重建前 K 名单。池 24 成员 ≈ 276 对 × 200 手 ≈ 5.5 万手/次。
+            if (leagueAuto && pool.total() > 0) {
+                // 成员表：0 = 当前策略，其余 = 池内**去重后**的快照。
+                // recent 与 archive 持有同一批 shared_ptr，不去重的话同一个
+                // 快照会被当两个成员，ELO 被写两次、互相覆盖。
+                const std::vector<texas::Snapshot*> members = pool.uniqueMembers();
+                const int nMem = static_cast<int>(members.size()) + 1;
+                std::vector<double> rating(static_cast<size_t>(nMem), 1500.0);
+                rating[0] = mainElo;
+                for (int i = 0; i < static_cast<int>(members.size()); ++i) {
+                    rating[static_cast<size_t>(i + 1)] = members[static_cast<size_t>(i)]->elo;
                 }
-                double wsum = 0.0;
-                std::printf("         [league] rr:");
-                for (int k = 0; k < K; ++k) {
-                    const int idx = startIdx + k;
-                    const texas::Snapshot* snapP = pool.at(0, idx);
-                    if (!snapP) continue;
-                    const texas::EvalResult rr =
-                        texas::evalMatch(models.actor, snapP->actor, leagueRrHands, 97531);
-                    const double x = rr.chipsPerHand / 100.0;
-                    double w = std::exp(-static_cast<double>(leagueBeta) * x);
-                    w = std::min(50.0, std::max(0.02, w));
-                    pool.recentW[static_cast<size_t>(idx)] = w;
-                    wsum += w;
-                    std::printf(" u%d %+7.1f(w%.2f)", snapP->update, rr.chipsPerHand, w);
+                // 成员 -> 两侧 actor（当前策略或某个快照）。
+                auto pairActors = [&](int ia, int ib, texas::nn::Actor A[2],
+                                      texas::nn::Actor B[2]) {
+                    for (int s = 0; s < 2; ++s) {
+                        if (ia == 0) {
+                            A[s] = models.actor[s];
+                        } else {
+                            const texas::Snapshot* sp = members[static_cast<size_t>(ia - 1)];
+                            A[s] = sp ? sp->actor[s] : models.actor[s];
+                        }
+                        if (ib == 0) {
+                            B[s] = models.actor[s];
+                        } else {
+                            const texas::Snapshot* sp = members[static_cast<size_t>(ib - 1)];
+                            B[s] = sp ? sp->actor[s] : models.actor[s];
+                        }
+                    }
+                };
+                constexpr double kEloK = 16.0;
+                constexpr double kEloScale = 400.0;
+                std::printf("         [league] rr: %d 成员全池循环赛（%d 手/对）\n", nMem,
+                            leagueRrHands);
+                for (int a = 0; a < nMem; ++a) {
+                    for (int b = a + 1; b < nMem; ++b) {
+                        texas::nn::Actor A[2], B[2];
+                        pairActors(a, b, A, B);
+                        const uint64_t seed =
+                            97531ULL + static_cast<uint64_t>(a) * 100003ULL +
+                            static_cast<uint64_t>(b);
+                        const texas::EvalResult rr =
+                            texas::evalMatch(A, B, leagueRrHands, seed);
+                        // 筹码净收益 -> [0,1] 胜分：每手按 ±1 BB 的对局折算。
+                        double score = 0.5 + rr.chipsPerHand / (2.0 * double(texas::kBigBlind));
+                        score = std::min(1.0, std::max(0.0, score));
+                        const double ra = rating[static_cast<size_t>(a)];
+                        const double rb = rating[static_cast<size_t>(b)];
+                        const double ea =
+                            1.0 / (1.0 + std::pow(10.0, (rb - ra) / kEloScale));
+                        const double eb =
+                            1.0 / (1.0 + std::pow(10.0, (ra - rb) / kEloScale));
+                        rating[static_cast<size_t>(a)] = ra + kEloK * (score - ea);
+                        rating[static_cast<size_t>(b)] = rb + kEloK * ((1.0 - score) - eb);
+                    }
                 }
-                if (wsum <= 0.0) {
-                    for (double& wv : pool.recentW) wv = 1.0;
+                mainElo = rating[0];
+                for (size_t i = 0; i < members.size(); ++i) {
+                    members[i]->elo = rating[i + 1];
+                }
+                pool.rebuildBest(kBest);
+                std::printf("         [league] elo: 当前 %.1f | 前 K(%d):", mainElo, kBest);
+                for (size_t i = 0; i < pool.bestIdx.size(); ++i) {
+                    const texas::Snapshot* sp = pool.memberAt(pool.bestIdx[i]);
+                    if (!sp) continue;
+                    std::printf(" u%d=%.0f", sp->update, sp->elo);
                 }
                 std::printf("\n");
                 std::fflush(stdout);
@@ -1479,6 +1634,9 @@ int cmdTrain(int argc, char** argv) {
 
             auto snap = std::make_shared<texas::Snapshot>();
             snap->update = u;
+            // R70：快照就是"当前的自己"，继承当前策略的 ELO（否则每次 push 都会
+            // 把新成员塞回 1500 的中位段，前 K 名单与真实强弱脱钩）。
+            snap->elo = mainElo;
             for (int s = 0; s < 2; ++s) {
                 snap->actor[s] = texas::nn::cloneActor(models.actor[s]);
                 snap->actor[s]->eval();
@@ -1513,6 +1671,12 @@ int cmdEval(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::Actor actors[2];
     texas::nn::Critic critics[2];
@@ -1631,10 +1795,20 @@ int cmdMatch(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::ModelConfig mcB = mc;
     mcB.hidden = argInt(argc, argv, "--b-hidden", static_cast<int>(mc.hidden));
     mcB.lstmHidden = argInt(argc, argv, "--b-lstm", static_cast<int>(mc.lstmHidden));
+    // B 侧同样可以有不同的 conv 宽度（--b-ah-net + 不同通道数）。
+    mcB.convWidth1 = argInt(argc, argv, "--b-conv-w1", static_cast<int>(mc.convWidth1));
+    mcB.convWidth2 = argInt(argc, argv, "--b-conv-w2", static_cast<int>(mc.convWidth2));
+    mcB.convWidth3 = argInt(argc, argv, "--b-conv-w3", static_cast<int>(mc.convWidth3));
     // B 侧默认 LSTM（对照组通常是旧检查点）；--b-ah-net 显式开。A 侧的
     // --ah-net 不得外溢，否则 B 装不上旧权重（04:09 闸门确认 H2H 空跑的根因）。
     mcB.ahNet = hasFlag(argc, argv, "--b-ah-net");
@@ -1774,6 +1948,12 @@ int cmdSoup(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     std::error_code ec;
     std::filesystem::create_directories(outDir, ec);
     for (int s = 0; s < 2; ++s) {
@@ -1919,7 +2099,9 @@ void probeOne(const texas::nn::Actor& actor, const char* label, const texas::HUS
     for (int i = 0; i < n; ++i) {
         const texas::Move& mv = lm[i].mv;
         if (lm[i].slot == texas::kSlotFold) std::snprintf(buf, sizeof buf, "fold");
-        else if (lm[i].slot == texas::kSlotCheckCall) std::snprintf(buf, sizeof buf, "call");
+        else if (texas::isCheckCallSlot(lm[i].slot))
+                std::snprintf(buf, sizeof buf, "%s",
+                              mv.kind == texas::MK_CHECK ? "check" : "call");
         else if (lm[i].slot == texas::kSlotAllIn) std::snprintf(buf, sizeof buf, "jam");
         else std::snprintf(buf, sizeof buf, "b%d-%d", int(mv.to), lm[i].toHi);
         std::printf(" %s=%.2f", buf, probs[lm[i].slot]);
@@ -1933,7 +2115,9 @@ void probeOne(const texas::nn::Actor& actor, const char* label, const texas::HUS
         for (int i = 0; i < n; ++i) {
             const texas::Move& mv = lm[i].mv;
             if (lm[i].slot == texas::kSlotFold) std::snprintf(buf, sizeof buf, "fold");
-            else if (lm[i].slot == texas::kSlotCheckCall) std::snprintf(buf, sizeof buf, "call");
+            else if (texas::isCheckCallSlot(lm[i].slot))
+                std::snprintf(buf, sizeof buf, "%s",
+                              mv.kind == texas::MK_CHECK ? "check" : "call");
             else if (lm[i].slot == texas::kSlotAllIn) std::snprintf(buf, sizeof buf, "jam");
             else std::snprintf(buf, sizeof buf, "b%d", int(mv.to));
             std::printf(" %s=%.4f", buf, q[lm[i].slot]);
@@ -2143,6 +2327,12 @@ int cmdCritFit(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
 
     texas::ModelSet models;
     for (int s = 0; s < 2; ++s) {
@@ -2244,6 +2434,17 @@ int cmdPolicyStats(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
+    // R65：ahNet 检查点必须显式声明，否则 loadActors 会按 LSTM 形状装载失败。
+    mc.ahNet = hasFlag(argc, argv, "--ah-net");
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     texas::nn::Actor actors[2];
     for (int s = 0; s < 2; ++s) {
         actors[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
@@ -2270,6 +2471,9 @@ int cmdPolicyStats(int argc, char** argv) {
     };
     Cnt sbOpen, bbVsOpen, sbVs3bet, bbVs4bet, bbFlopLead, bbFlopVsBet, sbFlopVsBet;
     Cnt sbRiverLead, bbRiverLead, sbRiverVsBet, bbRiverVsBet;
+    // R70：9 槽动作直方图。check 与 call 是**两个不同的槽**，必须分列，
+    // 否则看不出"R70 把合并槽拆开了"到底有没有生效。
+    long long slotCnt[texas::kNumActions] = {0};
     texas::Rng rng(static_cast<uint64_t>(seed));
     for (int h = 0; h < hands; ++h) {
         texas::HUState s = texas::dealNewHand(rng);
@@ -2279,6 +2483,10 @@ int cmdPolicyStats(int argc, char** argv) {
             const int need = texas::toCall(s, seat);
             const int pot = s.pot();
             const texas::Move mv = texas::policyMove(&actors[0], &actors[1], s, rng, temp);
+            {
+                const int sl = texas::slotOfMove(s, mv);
+                if (sl >= 0 && sl < texas::kNumActions) ++slotCnt[sl];
+            }
             if (s.street == texas::ST_PREFLOP) {
                 if (seat == 0 && s.numRaises == 0) {
                     add(sbOpen, mv, pot);  // 翻前第一次行动（面对盲注）
@@ -2326,6 +2534,23 @@ int cmdPolicyStats(int argc, char** argv) {
     show("BB 河牌先动", bbRiverLead);
     show("SB 河牌面对注", sbRiverVsBet);
     show("BB 河牌面对注", bbRiverVsBet);
+    {
+        long long tot = 0;
+        for (int i = 0; i < texas::kNumActions; ++i) tot += slotCnt[i];
+        std::printf(
+            "  9 槽动作分布 n=%lld | fold %5.1f%% | check %5.1f%% | call %5.1f%% | "
+            "0.5x %5.1f%% | 0.75x %5.1f%% | 1x %5.1f%% | 1.5x %5.1f%% | 2x %5.1f%% | "
+            "all-in %5.1f%%\n",
+            tot, pct(int(slotCnt[texas::kSlotFold]), int(tot)),
+            pct(int(slotCnt[texas::kSlotCheck]), int(tot)),
+            pct(int(slotCnt[texas::kSlotCall]), int(tot)),
+            pct(int(slotCnt[texas::slotOfSize(0)]), int(tot)),
+            pct(int(slotCnt[texas::slotOfSize(1)]), int(tot)),
+            pct(int(slotCnt[texas::slotOfSize(2)]), int(tot)),
+            pct(int(slotCnt[texas::slotOfSize(3)]), int(tot)),
+            pct(int(slotCnt[texas::slotOfSize(4)]), int(tot)),
+            pct(int(slotCnt[texas::kSlotAllIn]), int(tot)));
+    }
     return 0;
 }
 
@@ -3694,6 +3919,12 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     texas::nn::Actor actors[2];
     for (int s = 0; s < 2; ++s) {
         actors[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
@@ -3744,7 +3975,7 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
             int hole[2] = {int(st.hole[seat][0]), int(st.hole[seat][1])};
             int ccSlot = -1, foldSlot = -1;
             for (int k = 0; k < n; ++k) {
-                if (lm[k].slot == texas::kSlotCheckCall) ccSlot = lm[k].slot;
+                if (texas::isCheckCallSlot(lm[k].slot)) ccSlot = lm[k].slot;
                 else if (lm[k].slot == texas::kSlotFold) foldSlot = lm[k].slot;
             }
             auto isRaise = [](const texas::Move& mv) {
@@ -3986,7 +4217,7 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
                             if (lm[k].slot == texas::kSlotFold) {
                                 pFold = probs[lm[k].slot];
                                 hasFold = true;
-                            } else if (lm[k].slot == texas::kSlotCheckCall) {
+                            } else if (texas::isCheckCallSlot(lm[k].slot)) {
                                 pCall = probs[lm[k].slot];
                                 hasCall = true;
                             }
@@ -4040,7 +4271,7 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
                             if (need == 0) {
                                 float pBet = 0.0f;
                                 for (int k = 0; k < n; ++k) {
-                                    if (lm[k].slot != texas::kSlotCheckCall) {
+                                    if (!texas::isCheckCallSlot(lm[k].slot)) {
                                         pBet += probs[lm[k].slot];
                                     }
                                 }
@@ -4057,7 +4288,7 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
                                 double betSize = 0.0;
                                 for (int k = 0; k < n; ++k) {
                                     const int sl = lm[k].slot;
-                                    if (sl != texas::kSlotCheckCall) {
+                                    if (!texas::isCheckCallSlot(sl)) {
                                         pBet += probs[sl];
                                         betSize += double(probs[sl]) *
                                                    double(lm[k].mv.to - st.contrib[mySeat]);
@@ -4151,6 +4382,12 @@ int cmdShowdown(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     static texas::nn::Actor actors[2];
     if (!dir.empty()) {
         for (int s = 0; s < 2; ++s) {
@@ -4829,7 +5066,7 @@ int cmdSlumbotFit(int argc, char** argv) {
                         if (m.kind == texas::MK_FOLD) {
                             label = texas::kSlotFold;
                         } else if (m.kind == texas::MK_CHECK || m.kind == texas::MK_CALL) {
-                            label = texas::kSlotCheckCall;
+                            label = (m.kind == texas::MK_CHECK) ? texas::kSlotCheck : texas::kSlotCall;
                         } else {
                             const int maxTo = texas::maxRaiseTo(st, st.toAct);
                             if (m.kind != texas::MK_ALLIN && int(m.to) < maxTo) {
@@ -4863,6 +5100,12 @@ int cmdSlumbotFit(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     texas::nn::Actor actors[2];
     for (int s = 0; s < 2; ++s) {
         actors[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
@@ -4956,11 +5199,11 @@ int cmdSlumbotFit(int argc, char** argv) {
         }
         int best = 0;
         for (int a = 0; a < texas::kNumActions; ++a) best = std::max(best, cnt[a]);
-        std::printf("  座位%d 标签分布: fold %d, check/call %d, allin %d, 尺寸带 %d",
-                    s, cnt[texas::kSlotFold], cnt[texas::kSlotCheckCall],
-                    cnt[texas::kSlotAllIn],
-                    int(data.size()) - cnt[texas::kSlotFold] - cnt[texas::kSlotCheckCall] -
-                        cnt[texas::kSlotAllIn]);
+        std::printf("  座位%d 标签分布: fold %d, check %d, call %d, allin %d, 加注档 %d",
+                    s, cnt[texas::kSlotFold], cnt[texas::kSlotCheck],
+                    cnt[texas::kSlotCall], cnt[texas::kSlotAllIn],
+                    int(data.size()) - cnt[texas::kSlotFold] - cnt[texas::kSlotCheck] -
+                        cnt[texas::kSlotCall] - cnt[texas::kSlotAllIn]);
         std::printf(" | 多数类基率 %.3f\n", double(best) / double(data.size()));
     }
     for (int s = 0; s < 2; ++s) {
@@ -5039,7 +5282,7 @@ int cmdSlumbotFit(int argc, char** argv) {
                 }
                 auto grp = [](int a) {
                     if (a == texas::kSlotFold) return 0;
-                    if (a == texas::kSlotCheckCall) return 1;
+                    if (texas::isCheckCallSlot(a)) return 1;
                     if (a == texas::kSlotAllIn) return 3;
                     return 2;
                 };
@@ -5132,6 +5375,12 @@ int cmdSlumbot(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::Actor actors[2];
     for (int s = 0; s < 2; ++s) {
@@ -5824,6 +6073,12 @@ int cmdBlueprintDistill(int argc, char** argv) {
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
     mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
+    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
+    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
+    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
+    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
+    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
+    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
     texas::nn::Actor actors[2];
     texas::nn::Critic critics[2];
     for (int s = 0; s < 2; ++s) {
@@ -7581,9 +7836,7 @@ int main(int argc, char** argv) {
                                         const std::vector<texas::RiverCombo> rc = texas::riverCombos(st);
                                         std::vector<std::pair<texas::Card, texas::Card>> prs;
                                         for (const auto& cc : rc) prs.emplace_back(cc.c0, cc.c1);
-                                        const int kind = (last.slot == texas::kSlotFold)
-                                                            ? 0
-                                                            : (last.slot == texas::kSlotCheckCall ? 1 : 2);
+                                        const int kind = texas::slotKind3(last.slot);
                                         const auto w = texas::rangeFromHistory(st, mySeat, prs, 5, kind);
                                         double wT = 0.0, belowC = 0.0, tot = 0.0;
                                         for (size_t q = 0; q < rc.size() && q < w.size(); ++q) {
@@ -7995,6 +8248,17 @@ int main(int argc, char** argv) {
         return 0;
     }
     const std::string cmd = argc > 1 ? argv[1] : "help";
+    // R70：R65 的翻前尺寸带开关已随固定 5 档动作空间删除。老脚本里还带着
+    // 这两个参数，如果静默忽略就会「看起来生效」——直接报错，让旧脚本立刻暴露。
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i] ? argv[i] : "";
+        if (a == "--preflop-band-cap-mul" || a == "--preflop-band-max-bb") {
+            std::printf("!! %s 已随 R70 的固定 5 档动作空间删除（不再存在尺寸带）。\n"
+                        "   R70 的加注档是 callTo + f×(pot+need)，f ∈ {0.5,0.75,1,1.5,2}。\n",
+                        a.c_str());
+            return 2;
+        }
+    }
     if (cmd == "train") return cmdTrain(argc, argv);
     if (cmd == "eval") return cmdEval(argc, argv);
     if (cmd == "match") return cmdMatch(argc, argv);
