@@ -1727,9 +1727,12 @@ int cmdTrain(int argc, char** argv) {
             // 自己最近什么样，archive 防止策略跑偏后再也遇不到早期的自己。
             pool.push(snap, recentCap, archiveCap);
 
-            saveModels(models.actor, models.critic, outDir);
-            for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
         }
+        // 12-06：每 update 落盘（覆盖同一目录）。原先这段在 evalEvery 块内，
+        // 把 --eval-every 调到 25 后，崩溃最多丢 25 个 update（≈12 小时）。
+        // 现在与评测解耦：最坏只丢 1 个 update。兄弟项目的 --snapshot-every 是同一目的。
+        saveModels(models.actor, models.critic, outDir);
+        for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
     }
 
     saveModels(models.actor, models.critic, outDir);
