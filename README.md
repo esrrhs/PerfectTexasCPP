@@ -4,6 +4,10 @@
 训练与评估循环全部在 C++ 里。规则口径对齐 ACPC（50/100 盲注、20000 筹码 = 200BB、
 每街无加注上限、任意整数下注额），详见 [docs/RULES.md](docs/RULES.md)。
 
+> **项目名 = `PerfectTexasCPP`**（2026-12-05 由 `TexasMCCFR` 改回，与同级 `PerfectDouCPP` /
+> `PerfectMahjongCPP` / `PerfectPaoCPP` 命名惯例一致）。**技术路线 = PPO 自对局强化学习 + 部署开关**；
+> CFR 三条线（表格 MCCFR / potential-aware 抽象 / blend）已全部判死，代码保留但不再投入。
+
 当前目标：在 200BB 单挑上追平成熟 AI 基准（Slumbot）。现役基座 `stn2` 裸配
 **−0.63 ~ −0.68 BB/手**；**最终部署配置**为 R43 部署两件套（`stn2` + 翻前弃 3-bet 纪律
 + 河牌诈唬压尺寸），对外读数 **−0.3983 ± 0.0862 BB/手（28,993 手；未过 2σ 与 −0.22
@@ -33,7 +37,7 @@
 
 ---
 
-## 当前状态速览（2026-11-27）
+## 当前状态速览（2026-11-27，已被上方 12-05 速览取代，仅存档）
 
 - **R64 M6 终审已出（链条 11-17 09:24 跑满，账本补记于 11-27）：❌ FAIL ⇒ 路线 C（CFR）判死**。
   `stn2` + R43 两开关 + 河牌 blend（`--river-cfr 100 --river-cfr-min-pot 1500 --cfr-blend 1
@@ -418,7 +422,7 @@ ctest --test-dir build --output-on-failure      # 或直接跑 ./build/perfectte
 | `/Users/mingming/models/r24_rep24105` | 同配方复现臂；内部 **+3.1 ± 13.0**、大池 +736.1、solid **+626.7**（全场最高），**从未打外部** → 候选 R61 |
 | `/Users/mingming/models/abl_ctrl` | **同配方对照臂**（每条训练臂都要有它）：H2H +13.0 ± 20.5、solid +503.3、rule +1933.7 |
 | `/Users/mingming/models/slumbot_bc` | Slumbot 行为克隆（13 份日志 20,024 手）；留出 acc 0.729/0.738 但少弃少加 → 仅作对手用（R36 已拒） |
-| `ckpt_v12/` 等仓库内目录 | 教师蒸馏早期世代（历史存档，弱于 stn2）|
+| ~~`ckpt_v12/` 等仓库内目录~~ | 教师蒸馏早期世代（历史存档，弱于 stn2）；**已于 2026-12-05 清理，仅留记录** |
 | `~/models/ext_stn2/*.csv` | 全部外部逐手日志（基线 s1–s3/s96004–s96009/s96013、R43/R45/R55/R56 各段） |
 | `docs/GOAL.md` | **自治循环状态机**：目标、停止条件、候选队列、§6「当前在跑什么」 |
 | `docs/ITERATION_LEDGER.md` | 逐轮账本（假设/唯一变量/命令/seed/数字/结论） |
@@ -484,7 +488,12 @@ python3 tools/range_ev.py / range_train.py           # R10 监督范围数据（
 
 ---
 
-## 七、已决策：离线 CFR blueprint（方案 A）
+## 七、已判死（存档）：离线 CFR blueprint（方案 A）
+
+> **2026-12-05 结案**：本条路线**已判死**——R64 M6 终审 12,000 手 **−0.7700 ± 0.1669 BB/手**，
+> vs R43 候选 **−0.372 = −1.98σ（有害）**、绝对门 −0.22 差 3.3σ；表格 MCCFR M0 ε=22.7（门 ≤2）、
+> potential-aware 抽象（M3/M4）同判负。以下方案与工期估算**仅作存档**，不再执行。
+> 项目唯一在推进的路线是 AlphaHoldem 式 PPO 自对局（R70 已按论文严格对齐、单 update ETA 7.06 年 ⇒ 停表）。
 
 部署期求解已经关闭（见第三节）。要再往前，唯一有量级意义的方向是**离线 CFR blueprint**。
 关键前提：**GPU 帮不帮得上，取决于用哪一种 CFR**——这不是一台“有 GPU 就能快”的问题。
