@@ -3689,3 +3689,51 @@ P1/P2 入选规则用哪个口径？（**当前两者选到同一检查点 C/bes
 
 - **P0 维持通过**（独立复验，不采信自报）。本轮无新增 R70 代码改动。
 - 进入 **P1**：按执行计划 §2 启动论文规模吞吐标定，命令见下一条账本；ETA 以 `--games 54000` 的实测 update 墙钟为准，**不用 50 手冒烟的 upd/s 外推**。
+
+---
+
+## R70 P1：吞吐标定 **停表待裁决**（12-05 15:53:10–16:52:54，59 分 44 秒，**0 个 update 完成**）
+
+> 依据：`docs/R70_EXECUTION_PLAN.md` §2 P1 门禁「实测 ETA ≤ 5 年」与 §4 第 1 条停点
+> 「P1 实测 ETA > 5 年 ⇒ 立即停表并写账本，等用户裁决；不得擅自缩小网络或减少手数」。
+> **本条不含任何性能/强弱结论**，只有吞吐、资源、停表事实。
+
+### 1. 事实（数字）
+
+| 项 | 读数 |
+|---|---|
+| 启动命令 | `build_r70/perfecttexas train --ah-net --shared-actor --hidden 912 --conv-w1 96 --conv-w2 192 --conv-w3 384 --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 --minibatch 512 --games 54000 --updates 100 --workers 6 --eval-every 50 --league-auto --k-best 8 --league-rr-hands 200 --historical-prob 0.9 --rule-prob 0 --random-prob 0 --solid-prob 0 --champion-prob 0 --extra-opponent-prob 0 --seed 70002 --out /tmp/r70_p1` |
+| 起止 / 退出 | 15:53:10 → 16:52:54（**59 分 44 秒**），`P1_RC=143`（SIGTERM 停表） |
+| 硬件 | 10 核 / 32 GB 内存 / 磁盘余量 449 GB |
+| **完成 update 数** | **0**（日志 0 行、无 `models saved`、无检查点、无 `metric_log.csv`） |
+| 单 update 墙钟 | **> 59.7 分钟**（下界；第 1 个 update 始终未结束） |
+| 峰值 RSS | **8,866,400 KB ≈ 8.87 GB = 内存 27.7%**（门禁 < 80% ✅）；稳定段 6.5–6.6 GB |
+| CPU | 稳定段 **480–715%（≈5–7 核）**；累计 CPU 时间 **313 分钟 / 59 分钟墙钟 ≈ 5.3 核满载** |
+| 调用栈采样（`sample`，2 次） | `conv2d` 12–15、`ActorImpl::forward` 3–10、`torch::autograd::Engine` 4、`Adam::step` 3、`__kmp_fork_barrier` 50 ⇒ **在做 8.6M 前向 + PPO 反传，非死锁、非空转** |
+| **ETA 下界** | `50,000 × 59.7 min = 49,750 h = 2,073 天 = **5.68 年**`（联赛池随轮次增大只会更慢） |
+| P1 完整 100 updates 下界 | `100 × 59.7 min = **99.5 小时 ≈ 4.1 天**` 连续独占 10 核 |
+| 停表后核验 | `launchctl list` 无 `com.perfecttexas.*`；`ps` 无训练进程；未生成任何检查点 / CSV / 日志内容 |
+
+### 2. 归因（机制，不是表象）
+
+1. **采样侧**：`rcfg.games = 54000` 按 `workers=6` 分摊（`base = games/workers = 9000` 手/worker）；一手约 4–6 个决策 ⇒ 单 update 约 **21.6 万–32.4 万次 8.6M 参数前向**，全在 CPU。
+2. **更新侧**：`epochs=4`（默认）、`minibatch=512` ⇒ 约 **1700–2500 次 minibatch**；每次含 actor 8.63M + critic 7.09M ≈ **15.7M 参数的前向 + 反传 + Adam**。`torch::autograd::Engine` / `Adam::step` 在采样中命中，与此吻合。
+3. **联赛侧**：`leagueAuto` 在 `pool.total() > 0` 时触发全池 round-robin（每对 200 手），开销随快照池增长单调递增。
+4. 论文是 8×Titan V、每 iteration 131,072 样本；本机把 2.7B 手压在单机 10 核，且单 update 决策数（21.6 万+）**高于论文的 131,072**，是 CPU 口径下的结构性开销，不是 NaN/崩溃/空转。
+5. **读数局限（不粉饰）**：第 1 个 update 未完成 ⇒ `hands/s`、`upd/h`、checkpoint 落盘耗时、`metric_log.csv` 行数 **均未取得实测值**；ETA 用的是「单 update > 59.7 分钟」的**下界**，不是回归外推。50 手冒烟的 0.16 upd/s 按文档明确不可外推，**未使用**。
+6. **P1 门禁逐条**：ETA ≤ 5 年 ❌（下界 5.68 年）；内存 <80% ✅（27.7%）；无空转 ✅（CPU 满载 + 栈采样）；「100 updates 无 NaN / 无崩溃 / update 号严格递增」 **无法判定**（0 update，不粉饰成通过）。
+
+### 3. 裁决
+
+- **P1 停表**（`--updates 100` 未完成，0 update），依据 §2 门禁不过 + §4 第 1 条停点；P2 / P3 / P4 **一律不启动**。
+- **未改任何论文配方**：lr 3e-4 / clip 0.2 / γ 0.999 / λ 0.95 / δ1 3 / value-clip / 熵 0 / 8.6M / `--games 54000` / 50,000 updates 全部保持；**未缩网络、未减手数、未加熵、未加脚本对手、未开第二臂**。
+- **等用户裁决**（对应 §6 风险「8.6M 网络 CPU 前向过慢导致 ETA >5 年 → 请示是否换硬件」）：
+  1. 换硬件（多 GPU / 多机）后按同一命令重跑 P1；
+  2. 接受本机 **≥ 5.68 年**（且已超用户原先接受的 1–3 年）继续 P1→P3；
+  3. 允许只做「单 update 样本量 > 论文 131,072」的**实现层查因**（不改 `--games` / 网络 / 超参）；
+  4. 其它。
+  **未获裁决前不重启任何训练。**
+
+### 4. 本轮未做
+
+未覆盖旧 CSV / 日志 / 检查点（P1 产物全在 `/tmp/r70_p1*`，为空或仅停表记录）；未占用外部通道；未启动任何旧配方臂；未改 R65/R66/R68 未提交改动。
