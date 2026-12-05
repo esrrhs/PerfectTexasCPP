@@ -604,6 +604,115 @@ void testAhNet() {
           mv.kind == texas::MK_ALLIN);
 }
 
+// R70 论文严格模式：网络结构 / 输入表征 / 样本归属的代码级门禁。
+// 依据 AlphaHoldem AAAI-22 第 75 行（只有 game reward 驱动）、Figure 2
+// （两 ConvNet 参数隔离 + FC 融合，不编码 handcrafted features）、
+// K-Best Self-Play（只训练一个主智能体）。
+void testPaperStrict() {
+    section("R70 论文严格模式");
+
+    // ---- 1) 8.6M 精确校准，且严格模式下没有任何辅助头参数 ----
+    texas::nn::ModelConfig pmc;
+    pmc.ahNet = true;
+    pmc.hidden = 1019;
+    pmc.convWidth1 = 96;
+    pmc.convWidth2 = 192;
+    pmc.convWidth3 = 384;
+    texas::nn::Actor pa(std::make_shared<texas::nn::ActorImpl>(pmc));
+    long long params = 0;
+    int auxParams = 0;
+    auto isAuxKey = [](const std::string& n) {
+        return n.rfind("aux", 0) == 0 || n.rfind("opp", 0) == 0 ||
+               n.rfind("rng_", 0) == 0;
+    };
+    for (const auto& kv : pa->named_parameters()) {
+        params += kv.value().numel();
+        if (isAuxKey(kv.key())) ++auxParams;
+    }
+    // 1,686,144 Conv + 6,915,954 FC = 8,602,098 ≈ 论文 8.6M（+0.02%）
+    CHECK(params == 8602098);
+    CHECK(auxParams == 0);
+
+    // 旧 LSTM 路径必须仍注册辅助头（严格模式不得改动旧配方）
+    texas::nn::Actor la(std::make_shared<texas::nn::ActorImpl>(texas::nn::ModelConfig{}));
+    int lstmAux = 0;
+    for (const auto& kv : la->named_parameters()) {
+        if (isAuxKey(kv.key())) ++lstmAux;
+    }
+    CHECK(lstmAux > 0);
+
+    // ---- 2) 前向不读 388 维手工 node，也不读 rangeEq 组合级手工特征 ----
+    // 扰动 head 让分数非零，否则「全零 logits」会让这个断言形同虚设。
+    {
+        torch::NoGradGuard ng;
+        pa->head->weight.normal_(0.0, 0.1);
+        pa->head->bias.normal_(0.0, 0.01);
+    }
+    const int64_t B = 2, L = 3;
+    torch::Tensor node = torch::rand({B, texas::kNodeInput});
+    torch::Tensor node2 = torch::rand({B, texas::kNodeInput}) * 7.0f;
+    torch::Tensor seq = torch::zeros({B, texas::kHistSteps, texas::kHistDim});
+    torch::Tensor cardT = torch::rand({B, texas::kCardTensor});
+    torch::Tensor actT = torch::rand({B, texas::kActTensor});
+    torch::Tensor feat = torch::rand({L, texas::kActionInput});
+    torch::Tensor samp = torch::tensor({0, 0, 1});
+    torch::Tensor id = torch::tensor({1, 2, 3});
+    torch::Tensor rq0 = torch::zeros({B});
+    torch::Tensor rq1 = torch::ones({B});
+    pa->eval();
+    torch::Tensor l0 = pa->forward(node, seq, feat, samp, id, rq0, cardT, actT);
+    torch::Tensor l1 = pa->forward(node2, seq, feat, samp, id, rq1, cardT, actT);
+    CHECK(torch::allclose(l0, l1, 1e-6, 1e-6));
+    // 前向必须真的依赖两条 ConvNet 的输入
+    torch::Tensor cardT2 = torch::rand({B, texas::kCardTensor});
+    torch::Tensor l2 = pa->forward(node, seq, feat, samp, id, rq0, cardT2, actT);
+    CHECK(!torch::allclose(l0, l2, 1e-6, 1e-6));
+
+    // ---- 3) 每局只有一个主智能体座位进经验；critic 不吃开天眼 extra ----
+    texas::nn::ModelConfig rmc;
+    rmc.ahNet = true;
+    rmc.hidden = 32;
+    rmc.convWidth1 = 8;
+    rmc.convWidth2 = 8;
+    rmc.convWidth3 = 8;
+    texas::ModelSet ms;
+    for (int s = 0; s < 2; ++s) {
+        ms.actor[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(rmc));
+        ms.critic[s] = texas::nn::Critic(std::make_shared<texas::nn::CriticImpl>(rmc));
+    }
+    texas::HistoricalPool pool;
+    texas::RolloutConfig rc;
+    rc.games = 40;
+    rc.seed = 81818;
+    rc.paperStrict = true;
+    rc.oracleReward = false;
+    rc.criticOracleExtra = false;
+    rc.historicalProb = 0.0f;  // 池空 ⇒ 纯自对局，learnerSeat 逐局随机
+    rc.ruleProb = 0.0f;
+    rc.randomProb = 0.0f;
+    std::array<std::vector<texas::Transition>, 2> tr;
+    texas::RolloutStats rs;
+    texas::collectRollout(ms, &pool, rc, tr, rs);
+    std::set<int> g0, g1;
+    for (const auto& t : tr[0]) g0.insert(t.gameId);
+    for (const auto& t : tr[1]) g1.insert(t.gameId);
+    CHECK(!g0.empty() || !g1.empty());
+    // 一局不能两个座位都进经验；有些局 learnerSeat 全程没轮到行动
+    // （例如 SB 直接弃牌而 learnerSeat=BB），所以覆盖局数 ≤ 40。
+    const int covered = int(g0.size() + g1.size());
+    CHECK(covered <= 40);
+    CHECK(covered >= 20);
+    for (int g : g0) CHECK(g1.count(g) == 0);
+    // 训练样本必须约为「总决策数」的一半：两座位都收就会翻倍。
+    const size_t oneSeatSamples = tr[0].size() + tr[1].size();
+    CHECK(oneSeatSamples * 2 <= size_t(rs.decisions) + 8);
+    CHECK(rs.games == 40);
+    bool extraZero = true;
+    for (const auto& v : tr[0]) for (float f : v.extra) if (f != 0.0f) extraZero = false;
+    for (const auto& v : tr[1]) for (float f : v.extra) if (f != 0.0f) extraZero = false;
+    CHECK(extraZero);
+}
+
 // 脚本教师：分支续演的价值必须确定、有限、看牌。
 void testTeacher() {
     section("脚本教师");
@@ -3154,6 +3263,7 @@ int main() {
     testLearnerSeatBias();
     testDuplicateDeals();
     testAhNet();
+    testPaperStrict();
     testPolicySearch();
     testRangeSearch();
     testRiverCfr();

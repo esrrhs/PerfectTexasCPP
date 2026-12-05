@@ -1,7 +1,8 @@
 # R70 改动文档：nb=9 动作空间与 AlphaHoldem 论文严格对齐
 
-> 状态：**待执行（文档先行）**。实验已全部停止（R66-61k 于 12-05 14:5x 经 `launchctl bootout`
-> + 进程核对，无训练/评测残留）。
+> 状态：**P0 已落地并独立复验；12-05 追加「代码级完全对齐」（`--ah-net` = 论文严格模式），
+> 见 §4 / §11.3**。训练仍停表（P1 ETA 下界 5.68 年 > 5 年门，等裁决）。
+> 实验已全部停止（R66-61k 于 12-05 14:5x 经 `launchctl bootout` + 进程核对，无训练/评测残留）。
 > 依据：AlphaHoldem（AAAI-22）原文 `/tmp/alphaholdem.txt` 第 141–211 行；用户 12-05 裁决
 > 「先停实验、严格对齐论文」；两项已锁定口径（见 §0.2）。
 > 读取顺序：本文 = **改什么/怎么改**；`docs/R70_EXECUTION_PLAN.md` = **按什么顺序跑、什么门禁**。
@@ -168,10 +169,15 @@ need=50、f=1：新动作 delta=200，旧编码 200/150=1.33 → 落到 1.5 档�
 
 论文：8.6M = **1.8M Conv + 6.8M FC**。当前默认 16/32/64 + hidden 256 ≈ **0.55M**。
 
-选定配置（解析式校准，误差 +0.4%）：
+R70（12-05 代码级完全对齐后）：`--ah-net` 即**论文严格模式**——actor 只吃两条
+ConvNet 的展平输出 + 动作特征，不再拼 388 维手工 node；aux / opp / rng 共 10 个
+Linear 与 3 条残差支路**不注册、不参与前向、不计入参数量**。critic 同样只读
+ConvNet 输出，108 维开天眼 extra 由 rollout 置零。旧 LSTM 路径完整保留。
+
+选定配置（解析式校准，误差 **+0.02%**）：
 
 ```
---ah-net --conv-w1 96 --conv-w2 192 --conv-w3 384 --hidden 912
+--ah-net --conv-w1 96 --conv-w2 192 --conv-w3 384 --hidden 1019
 ```
 
 | 部分 | 计算 | 参数量 |
@@ -179,21 +185,26 @@ need=50、f=1：新动作 delta=200，旧编码 200/150=1.33 → 落到 1.5 档�
 | Card Conv1/2/3 | 6→96→192→384 | 835,296 |
 | Act Conv1/2/3 | 24→96→192→384 | 850,848 |
 | Conv 小计 | | **1,686,144**（论文 1.8M） |
-| FC 主干 l1..l4+head | 3092→912→912→912→1824→1 | 6,153,265 |
-| 辅助头（eq/opp/range 残差） | aux/opp/rng | 790,405 |
-| FC 小计 | | **6,943,670**（论文 6.8M） |
-| **Actor 合计** | | **8,629,814 ≈ 8.63M** |
+| FC 主干 l1..l4+head | 2704→1019→1019→1019→2038→1 | 6,915,954 |
+| FC 小计 | | **6,915,954**（论文 6.8M） |
+| **Actor 合计** | | **8,602,098 ≈ 8.60M** |
+
+> jointDim = Conv 展平 (384×1×4 + 384×1×3 = 2688) + 动作特征 16 = **2704**。
+> 12-05 前是 3092（含 388 维 node），FC 里另有 790,405 个不参与有效训练的辅助头
+> 参数，合计 8,629,814。删掉论文外结构后把容量挪回主干（hidden 912→1019），
+> **8,602,098 个参数全部参与前向与梯度，无注水参数**。
 
 落地方式：
 
 * **不改 `ModelConfig` 全局默认**（否则旧 LSTM 命令全部变形）；
 * 训练/评测脚本显式传上面 5 个参数；
-* `eval` / `match` / `slumbot` 目前**只解析 `--hidden`，不解析 `--conv-w1/2/3`**
-  （`policy-stats` 已解析）⇒ 必须补齐，否则 8.6M 检查点形状不符、加载失败；
-* 训练启动日志必须打印实际参数量（新增一行 `actor params: 8629814`），作为「确实是论文规模」的硬证据。
+* `eval` / `match` / `slumbot` 的 `--conv-w1/2/3` 解析已在 P0 补齐；
+* 训练启动日志打印 `actor params: 8602098`，作为「确实是论文规模」的硬证据；
+* `tests/test_main.cpp::testPaperStrict()` 断言参数量 == 8,602,098、无 aux/opp/rng
+  参数、且前向对 `node` / `rangeEq` 完全不敏感。
 
-> 偏离：论文 8 卡各 2048 的 batch 与 8.6M 是同一套；我们的 critic 与 actor 参数独立，
-> 训练期总参数 ≈2×。论文未说明 critic 是否共享主干，此项登记为偏离，不擅自改结构。
+> 偏离：critic 与 actor 参数独立，训练期总参数 ≈2×；论文未说明 critic 是否共享主干，
+> 此项登记为偏离，不擅自改结构。
 
 ## 5. PPO 超参（`include/texas/ppo.hpp` + 训练命令）
 
@@ -237,17 +248,21 @@ R70 命令（示例，脚本封装）：
 
 ```
 perfecttexas train --ah-net --shared-actor \
-  --hidden 912 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
   --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 \
   --minibatch 512 --games 54000 \
   --updates 50000 --workers 6 \
   --league-auto --k-best 8 --league-rr-hands 200 \
-  --historical-prob 0.9 --rule-prob 0 --random-prob 0 --solid-prob 0 \
+  --historical-prob 1.0 --rule-prob 0 --random-prob 0 --solid-prob 0 \
   --out ~/models/r70_paper
 ```
 
-* `--games 54000` × 50,000 ≈ **2.7B 手**；每 update 的决策数即本机的「iteration 样本量」，
-  与论文 131,072 的差异按实测决策/手记录。
+* `--ah-net` 自动启用**论文严格模式**（代码级强制，命令行不可覆盖）：只有 γ-return
+  的游戏奖励、损失只有 `Ltcp + Ltcv`、critic 不吃开天眼 extra、训练池只有 K-Best
+  历史版本、每局只保留主智能体座位样本。详见 §11.3。
+* `--games 54000` × 50,000 ≈ **2.7B 手**；50 手冒烟实测 **2.08 samples/hand**
+  ⇒ 约 **112,320 samples/iter**，论文 131,072（−14.3%）。手数严格对齐，样本量
+  差来自策略本身每手决策数，登记在 §11，不通过增减手数掩盖。
 * 本机 ~250 手/秒（小网络实测）→ 2.7B ≈ **125 天**；8.6M 网络在 CPU 上采样更慢，
   实际可能在 **1–3 年**。这是已知且经用户接受的代价，**不通过缩小网络/减少手数绕过**。
 * P1 阶段必须先实测 100 updates 的 `hands/s` 与 `upd/s`，把 ETA 写进账本再开长跑。
@@ -293,15 +308,20 @@ perfecttexas train --ah-net --shared-actor \
 
 | 项 | 论文 | R70 本机 | 理由 / 处置 |
 |---|---|---|---|
-| 硬件 | 8×Titan V + 64 核 | 单机 CPU（10 核） | 用户裁决本机硬跑；ETA 1–3 年 |
-| 总样本 | 6.5B / 2.7B 手 | 同（`--games 54000 × 50000`） | 不改规模 |
-| 网络 | 8.6M（1.8M conv + 6.8M FC） | 8.63M（1.69M + 6.94M） | 解析式校准，误差 +0.4% |
+| 硬件 | 8×Titan V + 64 核 | 单机 CPU（10 核） | 用户裁决本机硬跑；P1 ETA 5.68 年已停表待裁决 |
+| 网络 | 8.6M（1.8M Conv + 6.8M FC） | **8,602,098 = 1,686,144 Conv + 6,915,954 FC，全部有效参与** | 12-05 删辅助头 / 手工 node 后重新校准，误差 +0.02% |
 | critic | 未说明 | actor 独立 critic，总参 ≈2× | 不改结构，登记 |
 | minibatch | 2048/GPU，总 16384 | 512 | CPU 内存/吞吐；只影响更新节奏 |
 | 熵奖励 | 未提 | 0 | 严格按论文损失；不为稳定偷偷加 |
 | 五档公式 | 正文未给 | `callTo + f×(pot+need)` | 标准 pot-sized raise 口径；张量编码同步 |
 | K-Best 抽样 | Elo 前 K | Elo 前 K，均匀采样 | 论文未给抽样权重；PFSP 关闭 |
-| 对手池 | 仅历史版本 | 历史版本 + 少量纯自对局 | 主策略需保持在池中；脚本对手全部移出训练 |
+| 对手池 | 仅历史版本 | `historicalProb=1.0`；首轮池空时退化为当前策略自对局 | 严格模式代码级强制；脚本对手全 0 |
+| 总样本 | 6.5B samples / 2.7B 手 | 手数同；≈112,320 samples/iter（−14.3%） | 手数锁定不改；每局只收主座位，样本量由 1.8× 降到 0.86× |
+| 训练奖励 | 只有 game reward | 严格模式强制 `oracleReward=false`；损失只有 Ltcp+Ltcv | 12-05 代码级修复（§11.3） |
+| actor 输入 | card/act 张量，无 handcrafted features | 只吃两 ConvNet 输出 + 动作特征；388 维 node 被忽略 | 12-05 代码级修复（§11.3） |
+| critic 输入 | 论文未说明 | 只读 ConvNet 输出；108 维开天眼 extra 置零 | 12-05 代码级修复（§11.3） |
+| 辅助头 / 残差支路 | 无 | 严格模式不注册 10 个 Linear，logits 只有主干 | 12-05 代码级修复（§11.3） |
+| PPO epochs | 未给 | 4 | 论文未说明，登记 |
 | 评测 | vs Slumbot 200k 手 +111.56 mbb/h | 外部通道 ~1,160 手/小时 | 200k 手 ≈7.2 天，P4 按通道能力执行 |
 
 ### 11.1 R70 P0 实施中登记的实现差异（**不改变论文超参**）
@@ -331,6 +351,44 @@ P0 已按 §1–§6、§8、§9 落地，以下 5 处**实现方式**与本文�
 > 另：PPO `epochs=4`（`src/main.cpp:768`）论文未给，属「论文未说明」类实现细节，一并记录。
 > **状态性事实**：P1 因 ETA 5.68 年 > 5 年门停表、**0 个完整 update 跑过** ⇒ 上述对齐目前只有
 > 编译 / 单测 / 启动日志 / 50 手冒烟层面的证据，P2 的 7 项训练期结构检查一项未做，**不能称「完全匹配」**。
+
+> **12-05 后续**：§11.2 的 3 项偏离已由 §11.3 的代码级改动全部修复；本段保留为
+> 发现时的原始记录，不删改。
+
+### 11.3 12-05 代码级完全对齐（`--ah-net` = 论文严格模式）
+
+用户裁决「修改代码，完全对齐」后，逐条核对论文原文（第 75 / 149 / 153–165 /
+189–195 行）与 `src/` 实现，锁定 6 项论文硬判据偏离并**全部在代码里修掉**。
+严格模式由 `train --ah-net` 自动启用，**代码级强制，命令行不可覆盖**；旧 LSTM
+路径（R65/R66/R68 未提交改动、旧检查点）逐位不受影响。
+
+| # | 论文硬判据 | 修复前 | 修复后（代码位置） |
+|---|---|---|---|
+| 1 | 第 75 行「the only force ... is the game reward」；损失只有 `Ltcp + Ltcv` | `oracle=0.05` 开天眼 potential shaping；teacher / rule / foldAux / expert / anchor 可被命令行打开 | `src/main.cpp` 严格模式块统一强制 `oracleReward=false`、所有监督系数 0、熵/教师退火端点归零；`src/rollout.cpp` 跳过开局与逐决策的开天眼 equity 计算 |
+| 2 | Figure 2：两 ConvNet 参数隔离 + FC 融合，**不编码 handcrafted features** | actor 拼 388 维 node（handStrength / outs / preflopClass…）；3 条残差支路把 eqHat / oppHat / rangeEq 直接加进 logits | `src/nn.cpp` 严格模式 `x = hLast`（只含 Conv 输出），aux 段整体 `if (!ahNet)`；`src/learner.cpp` 严格模式走纯 `forward()` |
+| 3 | end-to-end，输入只有牌/动作张量 | rangeEq 是采样对手底牌的组合级后验手工特征，参与打分 | 严格模式不注册 `rngAct1/2`，`rangeEq` 参数被忽略；单测断言改 rangeEq 前后 logits 逐位相同 |
+| 4 | 不使用开天眼信息 | critic 默认吃 108 维 extra（对手底牌 + 完美信息胜率） | `criticOracleExtra=false` ⇒ `t.extra` 全零；`CriticImpl` 严格模式只读 Conv 输出 |
+| 5 | 8.6M 全部是有效训练参数 | 790,405 个辅助头参数计入 8.63M 却不参与有效训练 | 10 个 Linear 不注册；hidden 912→1019 把容量挪回主干 ⇒ **8,602,098 全活** |
+| 6 | K-Best Self-Play「trains only one agent」，131,072 samples/iter | `runBatch` 把**历史快照对手座位**的决策也写进 PPO batch（off-policy 污染 + 样本量 1.8×） | `RolloutConfig::paperStrict` + `GameCtx::learnerSeat`：每局只保留主智能体座位样本；50 手冒烟实测 **2.08 samples/hand** |
+
+**验收读数（12-05，`build_r70/`，0 训练算力）**
+
+| 门禁 | 实测 |
+|---|---|
+| 编译 | rc=0；仅 3 个既有无关警告（`slumbot.cpp:682`、`main.cpp:7786/8157`） |
+| 全量单测 | **49,876 通过 / 0 失败**（新增 `testPaperStrict()` 35 条断言） |
+| 50 手冒烟 | rc=0、无 NaN；`actor params: 8602098 \| critic 7655447 \| kNumActions=9` |
+| 严格模式回显 | `paper-strict: ON \| reward=game-only gamma-return \| loss=Ltcp+Ltcv \| aux/teacher/rule/anchor/entropy=0 \| scripts=0 \| historical=1.0 \| critic-extra=zeroed \| one learner seat/hand` |
+| PPO 回显 | `lr=0.0003 clip=0.2 gamma=0.999 lambda=0.95 trinalDelta1=3 valueClip=1 entropy=0 minibatch=512 epochs=4` |
+| 样本量 | `seat0=53 seat1=51 total=104 \| hands=50 \| samples/hand=2.08 \| paper 131072` |
+| policy-stats | 9 槽直方图 n=918，check 3.8% / call 15.8% 分列 |
+| 旧检查点 | `~/models/r66_shared` → 「动作空间不兼容」显式拒绝 |
+| 新检查点 | `/tmp/r70_paper_smoke` → `resumed from …`，`meta.txt=action_space=9` |
+
+**仍未对齐（论文未给参数 / 硬件，登记不粉饰）**：minibatch 512 vs 论文 2048/GPU
+（总 16,384）、PPO `epochs=4`、critic 与 actor 参数独立、单 iter 样本量 −14.3%、
+单机 CPU 而非 8×Titan V、P1 ETA 下界 5.68 年。**P2 的 7 项训练期结构检查一项未做，
+0 个完整 update 跑过；代码层面对齐不等于训练结果对齐。**
 
 ## 12. 不做的事
 

@@ -688,8 +688,9 @@ int cmdTrain(int argc, char** argv) {
         std::printf("shared actor: SB/BB 共用一套参数（初始化 = 两座位平均）\n");
     }
 
-    // R70：打印实际参数量。论文是 8.6M（1.8M conv + 6.8M FC），这一行是
-    // "确实是论文规模"的硬证据（P0 门禁要求 actor params: 8629814）。
+    // R70：打印实际参数量。论文 8.6M = 1.8M Conv + 6.8M FC。论文严格模式下
+    // 辅助头不注册，打印出来的每一个参数都参与前向与梯度（无注水参数）。
+    // 8,602,098 = 1,686,144 Conv + 6,915,954 FC（hidden=1019），误差 +0.02%。
     {
         long long actorParams = 0;
         for (const auto& p : models.actor[0]->parameters()) actorParams += p.numel();
@@ -760,8 +761,9 @@ int cmdTrain(int argc, char** argv) {
     pcfg.entCoef = static_cast<float>(argDouble(argc, argv, "--entropy", 0.01));
     // 熵系数从 --entropy 线性退火到 --entropy-final（默认等于 --entropy）。
     // 训练末期把分布收紧，部署时 T=1 就接近"尖策略"，不必靠温度后处理。
-    const float entropy0 = pcfg.entCoef;
-    const float entropyFinal =
+    // R70：非 const，论文严格模式会把退火端点强制归零（见下方 paperStrict 块）。
+    float entropy0 = pcfg.entCoef;
+    float entropyFinal =
         static_cast<float>(argDouble(argc, argv, "--entropy-final", pcfg.entCoef));
     pcfg.epochs = argInt(argc, argv, "--epochs", 4);
     // R70：折扣因子。论文 gamma=0.999（ppo.hpp 的默认值），命令可显式覆盖。
@@ -790,7 +792,7 @@ int cmdTrain(int argc, char** argv) {
     const float foldAuxCoef = static_cast<float>(argDouble(argc, argv, "--fold-aux-coef", 0.0));
     pcfg.ruleCoef += foldAuxCoef;
     const int teacherDecay = argInt(argc, argv, "--teacher-decay", 0);
-    const float teacherCoef0 = pcfg.teacherCoef;
+    float teacherCoef0 = pcfg.teacherCoef;  // R70：严格模式下强制归零
     const int teacherReplay = argInt(argc, argv, "--teacher-replay", 0);
     const int teacherReplaySteps = argInt(argc, argv, "--teacher-replay-steps", 2);
     const float teacherReplayCoef =
@@ -1080,6 +1082,57 @@ int cmdTrain(int argc, char** argv) {
     rcfg.ruleTargetRatio = static_cast<float>(argDouble(argc, argv, "--river-rule-ratio", 1.5));
     rcfg.teacherMinPot = static_cast<float>(argDouble(argc, argv, "--teacher-min-pot", 0.0));
 
+    // ================================================================
+    // R70 论文严格模式：train --ah-net 自动启用，**代码级强制，命令行不可覆盖**。
+    // 依据 AlphaHoldem AAAI-22 第 75 行「the only force to drive the model to
+    // learn is the game reward」、第 155–163 行损失只有 Ltcp + Ltcv、以及
+    // K-Best Self-Play「只训练一个主智能体，对手是 ELO 前 K 的历史版本」。
+    // 这里只清理论文之外的成分；lr / clip / γ / λ / δ / 网络尺寸 / 熵 /
+    // minibatch / updates / games 的论文配方仍由命令行显式给出，不动。
+    // ================================================================
+    const bool paperStrict = mc.ahNet;
+    if (paperStrict) {
+        rcfg.paperStrict = true;
+        // 1) 奖励：只保留终局 payoff 的 γ-return，去掉开天眼 potential shaping
+        rcfg.oracleReward = false;
+        rcfg.oracleCoef = 0.0f;
+        rcfg.rewardPower = 1.0f;
+        rcfg.potAdvWeight = 0.0f;
+        // 2) critic 不吃 108 维开天眼 extra（对手底牌 + 完美信息胜率）
+        rcfg.criticOracleExtra = false;
+        rcfg.oracleExact = false;
+        // 3) 训练池只有 K-Best 历史版本；脚本 / 搜索 / 教师 / 冻结对手全清
+        rcfg.historicalProb = 1.0f;
+        rcfg.ruleProb = rcfg.randomProb = rcfg.proProb = rcfg.searchProb = 0.0f;
+        rcfg.solidProb = rcfg.tightProb = rcfg.trapperProb = rcfg.sharkProb = 0.0f;
+        rcfg.spammerProb = rcfg.maniacProb = rcfg.rangerProb = 0.0f;
+        rcfg.oppCfrProb = rcfg.folderProb = rcfg.selfSharpProb = 0.0f;
+        rcfg.searchOppProb = rcfg.expertProb = 0.0f;
+        rcfg.extraOpponentProb = 0.0f;
+        rcfg.extraOpponentCount = 0;
+        rcfg.mixedFrozen = false;
+        rcfg.fixedOpponent[0] = rcfg.fixedOpponent[1] = nullptr;
+        for (auto& e : rcfg.extraOpponents) { e[0] = nullptr; e[1] = nullptr; }
+        rcfg.bigPotOpponent[0] = rcfg.bigPotOpponent[1] = nullptr;
+        // 4) 论文外的监督 / 辅助损失 / 引导探索全部清零
+        rcfg.teacher = false;
+        rcfg.rangeEqSamples = 0;
+        rcfg.rangeSearchSamples = 0;
+        rcfg.riverCfrIters = 0;
+        rcfg.foldRegretCoef = rcfg.foldAuxCoef = rcfg.foldAuxTwoWay = 0.0f;
+        rcfg.badFoldFixProb = 0.0f;
+        pcfg.teacherCoef = pcfg.ruleCoef = 0.0f;
+        pcfg.auxEquityCoef = pcfg.oppModelCoef = pcfg.anchorCoef = 0.0f;
+        // 退火端点也要归零，否则训练循环会把熵 / 教师系数重新写回去
+        pcfg.entCoef = 0.0f;
+        entropy0 = entropyFinal = 0.0f;
+        teacherCoef0 = 0.0f;
+        std::printf("paper-strict: ON (--ah-net) | reward=game-only gamma-return"
+                    " | loss=Ltcp+Ltcv | aux/teacher/rule/anchor/entropy=0"
+                    " | scripts=0 | historical=1.0 | critic-extra=zeroed"
+                    " | one learner seat/hand\n");
+    }
+
     // 加注次数上限：0 = 无上限，和 ACPC 一致。非 0 时退回旧版"每街 N 次"的口径。
     const int maxRaises = argInt(argc, argv, "--max-raises", texas::kNoRaiseCap);
     texas::setDefaultMaxRaises(maxRaises);
@@ -1289,6 +1342,17 @@ int cmdTrain(int argc, char** argv) {
                retStd = 0, valMean = 0, valStd = 0, valCorr = 0, rcrit = 0;
         double auxMse = 0, auxMae = 0, auxPred = 0, auxLab = 0;
         double oppMse = 0, oppMae = 0, oppPred = 0, oppLab = 0;
+
+        // R70 论文严格模式：单 iteration 样本量对齐论文 131,072
+        // （8 MPI × 128 env × 128 step）。只在第一个 update 回显，避免刷屏。
+        if (paperStrict && lu == 1) {
+            const size_t n0 = tr[0].size(), n1 = tr[1].size();
+            std::printf("  paper-strict samples/iter: seat0=%zu seat1=%zu total=%zu"
+                        " | hands=%d | samples/hand=%.2f | paper 131072\n",
+                        n0, n1, n0 + n1, games,
+                        games > 0 ? double(n0 + n1) / double(games) : 0.0);
+            std::fflush(stdout);
+        }
 
         std::array<texas::BatchTensors, 2> batches;
         std::array<texas::ppo::Stats, 2> sts;

@@ -87,6 +87,8 @@ struct GameCtx {
     int snapIdx[2] = {-1, -1};
     uint8_t extraIdx = 0;          // 本局抽中的额外固定对手编号
     int lastIdx[2] = {-1, -1};
+    // R70 论文严格模式：本局唯一的主智能体座位，只有它的决策进经验池。
+    int learnerSeat = -1;         // -1 = 两座位都收集（旧行为）
     float phi[2] = {0.0f, 0.0f};  // 上次开天眼势能
     uint8_t eqStamp = 255;        // 胜率缓存对应的公共牌张数
     float eq0 = 0.5f;
@@ -2815,6 +2817,14 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             }
         }
 
+        if (cfg.paperStrict) {
+            // 论文 K-Best：一局里只有一个主智能体，另一座位是 ELO 前 K 的
+            // 历史版本。首轮池为空时退化为当前策略自对局，随机指定一个座位。
+            g.learnerSeat = (oppSeat >= 0 && oppRole != ROLE_LATEST)
+                                ? (1 - oppSeat)
+                                : static_cast<int>(rng() & 1u);
+        }
+
         if (forcedSeat >= 0) {
             if (forcedRole == ROLE_RULE) {
                 ++stats.vsRule;
@@ -2858,9 +2868,13 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             ++stats.vsLatest;
         }
 
-        for (int seat = 0; seat < 2; ++seat) {
-            g.phi[seat] = phiOf(g.st, seat,
-                                equityFor(g, seat, cfg.equityIters, cfg.oracleExact));
+        // R70 论文严格模式没有 potential-based shaping，开局这两次开天眼
+        // 胜率计算（每局 2 次 × 32/512 次蒙特卡洛）纯属浪费，直接跳过。
+        if (!cfg.paperStrict) {
+            for (int seat = 0; seat < 2; ++seat) {
+                g.phi[seat] = phiOf(g.st, seat,
+                                    equityFor(g, seat, cfg.equityIters, cfg.oracleExact));
+            }
         }
         g.active = true;
     }
@@ -2942,7 +2956,11 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         for (int64_t i = 0; i < B; ++i) {
             GameCtx& g = gs[static_cast<size_t>(idx[static_cast<size_t>(i)])];
             Transition& t = tmp[static_cast<size_t>(i)];
-            const float eq = equityFor(g, seat, cfg.equityIters, cfg.oracleExact);
+            // R70 严格模式：critic extra 置零、无稠密奖励、无坏弃标签，
+            // 开天眼胜率一个都不需要；给中性值并跳过每决策一次蒙特卡洛。
+            const float eq = cfg.paperStrict
+                                 ? 0.5f
+                                 : equityFor(g, seat, cfg.equityIters, cfg.oracleExact);
             Obs obs;
             encodeObservation(g.st, obs, eq);
             t.node = obs.node;
@@ -2953,9 +2971,9 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             // 用 actor 也看得到的节点特征（信息集上的 V）。
             if (cfg.criticOracleExtra) t.extra = obs.extra;
 
-            // 对手建模头标签：对手当前牌力百分位（与节点特征里的我方 handStrength
-            // 同一口径，含听牌折算）。这里只做标注，不改变任何行为。
-            {
+            // 对手建模头标签：对手当前牌力百分位（旧路径专用）。R70 严格模式
+            // 没有任何辅助损失，不读对手底牌、不做这项开天眼标注。
+            if (!cfg.paperStrict) {
                 const int oppSeat = 1 - seat;
                 Card oh[2] = {static_cast<Card>(g.st.hole[oppSeat][0]),
                               static_cast<Card>(g.st.hole[oppSeat][1])};
@@ -3217,9 +3235,17 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 g.phi[seat] = phi;
             }
 
-            const int index = static_cast<int>(out[static_cast<size_t>(seat)].size());
-            out[static_cast<size_t>(seat)].push_back(std::move(t));
-            g.lastIdx[seat] = index;
+            // R70 论文严格模式：一局只保留主智能体座位的 transition。
+            // 对手座位是 K-Best 历史快照（或首轮的当前策略副本），它的
+            // 行为策略不是待优化策略，收进 PPO 既是 off-policy 污染，又让
+            // 单 iter 样本量约为论文 131,072 的 1.8 倍。
+            if (cfg.paperStrict && seat != g.learnerSeat) {
+                g.lastIdx[seat] = -1;  // finishGame 不会给它回填终局回报
+            } else {
+                const int index = static_cast<int>(out[static_cast<size_t>(seat)].size());
+                out[static_cast<size_t>(seat)].push_back(std::move(t));
+                g.lastIdx[seat] = index;
+            }
             if (g.st.terminal()) finishGame(g);
         }
     };

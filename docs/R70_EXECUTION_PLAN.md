@@ -57,7 +57,14 @@
 - [ ] 冒烟模型 `policy-stats` 能输出 9 槽分布，check 与 call 分列；
 - [ ] 单测断言翻前 5 档 = `{200,250,300,400,500}`，且 all-in 槽独立；
 - [ ] 旧 ahNet 检查点被显式拒绝（错误信息含「动作空间不兼容」）；
+- [ ] **论文严格模式（`--ah-net`）回显 `paper-strict: ON`，`actor params: 8602098`，
+  `oracle=0.00`；`samples/hand ≈ 2.1`（每局只收主智能体座位）**；
 - [ ] `git diff` 只包含改动文档 §1–§9 列出的文件。
+
+> 12-05 代码级完全对齐后，网络由 `--hidden 912`（8,629,814，含 790,405 个未参与
+> 有效训练的辅助头参数）改为 **`--hidden 1019`（8,602,098，全部有效参与）**。
+> 详见 `docs/R70_PAPER_ALIGN_CHANGES.md` §4 / §11.3。P0 的历史读数 8,629,814
+> 保留在账本原文，不回改。
 
 **明确不做**：不启动 P1 以外的任何训练；不用冒烟结果判断强弱。
 
@@ -68,10 +75,13 @@
 **做法**
 
 ```
---updates 100 --games 54000 --workers 6 --eval-every 50
+--ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+--updates 100 --games 54000 --workers 6 --eval-every 50 \
+--lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 --minibatch 512
 ```
 
-（`--metric-*` 关闭或极稀，避免 eval 抢占采样。）
+（`--metric-*` 关闭或极稀，避免 eval 抢占采样。`--ah-net` 自动启用论文严格模式，
+训练池/奖励/辅助损失由代码强制，命令行不可覆盖。）
 
 **记录**：`hands/s`、`upd/小时`、每 update 墙钟、峰值内存、error/NaN 计数、
 `metric_log.csv` 行数、checkpoint 落盘耗时。由此重算：

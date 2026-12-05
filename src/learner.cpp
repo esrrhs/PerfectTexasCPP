@@ -292,7 +292,12 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor logits;
             torch::Tensor eqHat;
             torch::Tensor oppHat;
-            {
+            if (actor->config.ahNet) {
+                // R70 论文严格模式：PPO 更新只走双 ConvNet + FC 的纯前向，
+                // 不产生 eqHat / oppHat，也不允许任何辅助头拿到梯度。
+                logits = actor->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
+                                        rangeEqMb, cardMb, actTMb);
+            } else {
                 auto auxOut = actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
                                                 rangeEqMb, cardMb, actTMb);
                 logits = auxOut.logits;
@@ -363,7 +368,7 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             // 目标 = 开天眼真实胜率（B.auxLabel，取自观测 extra[0]）。
             // 只用不完全信息回归它，逼 actor 的共享表示学"对手范围有多强"。
             // 残差支路用的是 detach 的 eqHat，所以策略梯度不会反向污染校准。
-            if (config.auxEquityCoef > 0.0f) {
+            if (config.auxEquityCoef > 0.0f && eqHat.defined()) {
                 torch::Tensor auxReal = B.auxLabel.index_select(0, mbIdx).to(device);
                 torch::Tensor diff = eqHat - auxReal;
                 torch::Tensor auxLoss = diff.pow(2).mean();
@@ -378,7 +383,7 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             // 目标 = 对手当前牌力百分位。与上面的"我的胜率"互补：这里学的是
             // 对手范围本身（行动序列 -> 对手有多强），残差支路再把它接进动作
             // 打分。外部赤字集中在翻后大池的"能不能继续"，正是这个量的用途。
-            if (config.oppModelCoef > 0.0f) {
+            if (config.oppModelCoef > 0.0f && oppHat.defined()) {
                 torch::Tensor oppReal = B.oppLabel.index_select(0, mbIdx).to(device);
                 torch::Tensor odiff = oppHat - oppReal;
                 torch::Tensor oppLoss = odiff.pow(2).mean();
@@ -602,7 +607,12 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             torch::Tensor logits;
             torch::Tensor eqHat;
             torch::Tensor oppHat;
-            {
+            if (actor->config.ahNet) {
+                // R70 论文严格模式：PPO 更新只走双 ConvNet + FC 的纯前向，
+                // 不产生 eqHat / oppHat，也不允许任何辅助头拿到梯度。
+                logits = actor->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
+                                        rangeEqMb, cardMb, actTMb);
+            } else {
                 auto auxOut = actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
                                                 rangeEqMb, cardMb, actTMb);
                 logits = auxOut.logits;
@@ -659,7 +669,7 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             // 目标 = 开天眼真实胜率（B.auxLabel，取自观测 extra[0]）。
             // 只用不完全信息回归它，逼 actor 的共享表示学"对手范围有多强"。
             // 残差支路用的是 detach 的 eqHat，所以策略梯度不会反向污染校准。
-            if (config.auxEquityCoef > 0.0f) {
+            if (config.auxEquityCoef > 0.0f && eqHat.defined()) {
                 torch::Tensor auxReal = B.auxLabel.index_select(0, mbIdx).to(device);
                 torch::Tensor diff = eqHat - auxReal;
                 torch::Tensor auxLoss = diff.pow(2).mean();
@@ -674,7 +684,7 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             // 目标 = 对手当前牌力百分位。与上面的"我的胜率"互补：这里学的是
             // 对手范围本身（行动序列 -> 对手有多强），残差支路再把它接进动作
             // 打分。外部赤字集中在翻后大池的"能不能继续"，正是这个量的用途。
-            if (config.oppModelCoef > 0.0f) {
+            if (config.oppModelCoef > 0.0f && oppHat.defined()) {
                 torch::Tensor oppReal = B.oppLabel.index_select(0, mbIdx).to(device);
                 torch::Tensor odiff = oppHat - oppReal;
                 torch::Tensor oppLoss = odiff.pow(2).mean();

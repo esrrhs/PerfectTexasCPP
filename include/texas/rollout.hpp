@@ -201,6 +201,13 @@ struct RolloutConfig {
     // R70：论文 K-Best Self-Play（Algorithm 2）。>0 时对手从**ELO 前 K 名**里
     // 均匀抽样（PFSP 权重关闭）。0 = 关（沿用旧的 recent/archive 抽样）。
     int kBest = 0;
+    // R70 论文严格模式（由 train --ah-net 自动置位，代码级强制）：
+    // 论文「trains only one agent」——每局只有主智能体座位（learnerSeat）
+    // 的决策进入经验；对手座位（K-Best 历史快照 / 首轮自对局副本）的
+    // transition 一律丢弃。旧配方把两座位都收集，既让历史快照的 off-policy
+    // 决策污染 PPO，也让单 iter 样本量约为论文 131,072 的 1.8 倍。
+    // 评估 / 旧 LSTM 路径保持 false（两座位都收集，行为逐位不变）。
+    bool paperStrict = false;
     bool oracleReward = true;      // 开天眼稠密奖励
     float oracleCoef = 0.05f;
     // R12：对「明显坏弃」加软惩罚（只在训练期、双方底牌已知时算）。

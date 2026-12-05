@@ -3737,3 +3737,77 @@ P1/P2 入选规则用哪个口径？（**当前两者选到同一检查点 C/bes
 ### 4. 本轮未做
 
 未覆盖旧 CSV / 日志 / 检查点（P1 产物全在 `/tmp/r70_p1*`，为空或仅停表记录）；未占用外部通道；未启动任何旧配方臂；未改 R65/R66/R68 未提交改动。
+
+## R70 代码级完全对齐（12-05 复核后，0 训练算力）
+
+### 1. 事实
+
+触发：用户「修改代码，完全对齐」。逐条核对论文 `/tmp/alphaholdem.txt` 第 75 / 149 /
+153–165 / 189–195 行与 `src/`，确认 §11.2 登记的 3 项之外还有结构级偏离，共 6 项；
+本轮**全部改代码修掉**，不是再补一份登记表。
+
+| 项 | 改前 | 改后 |
+|---|---|---|
+| 训练奖励 | `oracle=0.05` 开天眼 potential shaping | 严格模式强制 `oracleReward=false`，只有终局 payoff 的 γ-return |
+| actor 输入 | 388 维手工 node + 两 ConvNet 输出 | 只吃两 ConvNet 输出 + 动作特征（jointDim 3092→2704） |
+| logits | 3 条 aux/opp/rng 残差支路直接加进分数 | 严格模式整段 `if (!ahNet)` 跳过；PPO 走纯 `forward()` |
+| critic | 108 维开天眼 extra | `t.extra` 全零 + 只读 Conv 输出 |
+| 参数 | 8,629,814 含 790,405 个未有效训练参数 | **8,602,098 全活**（hidden 912→1019），误差 +0.02% |
+| 样本归属 | 两座位全收，历史快照对手决策也进 PPO | 每局只收主智能体座位；50 手实测 **2.08 samples/hand** |
+
+**改动文件**：`include/texas/nn.hpp`、`src/nn.cpp`、`src/learner.cpp`、
+`include/texas/rollout.hpp`、`src/rollout.cpp`、`src/main.cpp`、
+`tests/test_main.cpp`、`docs/R70_PAPER_ALIGN_CHANGES.md`、
+`docs/R70_EXECUTION_PLAN.md`、`docs/GOAL.md`、本账本。
+旧 LSTM / R65-R66-R68 未提交改动逐位保留。
+
+**门禁读数（现场重跑，不采信文档自报）**
+
+| 项 | 实测 |
+|---|---|
+| `cmake --build build_r70 -j` | rc=0；3 个既有无关警告（`slumbot.cpp:682`、`main.cpp:7786/8157`） |
+| `build_r70/perfecttexas_tests` | **49,876 通过 / 0 失败**（P0 是 49,841/0，新增 35 条 `testPaperStrict` 断言） |
+| 50 手冒烟 | rc=0、无 NaN；`actor params: 8602098 \| critic 7655447 \| kNumActions=9` |
+| 严格模式回显 | `paper-strict: ON \| reward=game-only gamma-return \| loss=Ltcp+Ltcv \| aux/teacher/rule/anchor/entropy=0 \| scripts=0 \| historical=1.0 \| critic-extra=zeroed \| one learner seat/hand` |
+| PPO 回显 | `lr=0.0003 clip=0.2 gamma=0.999 lambda=0.95 trinalDelta1=3 valueClip=1 entropy=0 minibatch=512 epochs=4` |
+| 样本量 | `seat0=53 seat1=51 total=104 \| hands=50 \| samples/hand=2.08 \| paper 131072` ⇒ 54,000 手/iter ≈ **112,320 samples**（论文 131,072，−14.3%） |
+| 新增断言 | 参数量 == 8,602,098；无 aux/opp/rng 参数；前向对 node/rangeEq 不敏感、对 cardT 敏感；每局最多一个座位进经验、样本数 ≤ 决策数一半、`t.extra` 全零 |
+| policy-stats | 9 槽 n=918，check 3.8% / call 15.8% 分列 |
+| 旧检查点 | `~/models/r66_shared` → 「动作空间不兼容」显式拒绝 |
+| 新检查点 | `/tmp/r70_paper_smoke` → `resumed from …` |
+
+### 2. 归因
+
+1. **奖励侧**：论文第 75 行「the only force to drive the model to learn is the game
+   reward」，损失定义（第 155–163 行）只有 `Ltcp + Ltcv`。旧 `oracle=0.05` 用对手底牌
+   的 potential-based shaping，是论文外的稠密奖励；逐决策 `equityFor()` 蒙特卡洛
+   也是 P1 采样开销的一部分。
+2. **结构侧**：论文 Figure 2 是 card/act 张量 → 两条参数隔离的 ConvNet → FC 融合。
+   旧实现额外拼 388 维手工特征，并让 eqHat / oppHat / rangeEq（组合级外部计算）
+   经 3 条残差支路直接改 logits，既不是 end-to-end，也不是论文结构。
+3. **参数账**：790,405 个辅助头参数计入 8.63M 却没有辅助损失系数（全 0），残差支路
+   虽末层零初始化但会被策略梯度带动 ⇒ 8.6M 有注水。删结构后把容量挪回 FC 主干，
+   hidden 912→1019 使 Conv/FC = 1.686M / 6.916M，与论文 1.8M / 6.8M 同量级。
+4. **样本口径**：`collectRollout` 按局分配一个「对手座位」，但 `runBatch` 对该座位也
+   写 `out[seat]`；K-Best 局里那个座位是历史快照，其决策被当成当前策略样本进 PPO，
+   属 off-policy 污染，且把 2.7B 手对应的决策样本从 ≈6.5B 抬到 ≈11.7B（1.8×）。
+   改成每局只留 `learnerSeat` 后降到 2.08 samples/hand。
+5. **吞吐副作用（不是偷减规模）**：训练样本减半、逐决策开天眼 MC 被去掉，但
+   P1 的 59:44 / 0 update 是**旧代码**下的读数；新代码未重跑 P1，ETA 必须重新标定，
+   不得直接沿用 5.68 年。
+
+### 3. 裁决
+
+- **代码层面对齐完成**：6 项论文硬判据全部修复，门禁全绿；未改 lr / clip / γ / λ /
+  δ / 熵 / minibatch / 50k updates / 2.7B 手；未缩网络（有效参数反而更贴近 8.6M）、
+  未减手数、未开第二臂、未改 R70 名称、未重做方案设计。
+- **训练仍停表**：P1 ETA 5.68 年是旧代码读数。新代码需按执行计划 §2 重跑 P1 标定
+  后才能判断是否过 5 年门；**未获用户裁决前不重启任何训练**，P2/P3/P4 不启动。
+- **仍登记为偏离**（论文未给参数 / 硬件，不粉饰）：minibatch 512 vs 2048/GPU、
+  `epochs=4`、critic 与 actor 参数独立、samples/iter −14.3%、单机 CPU、外部评测通道容量。
+- **不能称「训练结果对齐」**：0 个完整 update 跑过，P2 的 7 项训练期结构检查一项未做。
+
+### 4. 本轮未做
+
+未覆盖旧 CSV / 日志 / 检查点；未占用外部通道；未启动任何训练；未改 R65/R66/R68
+未提交改动。
