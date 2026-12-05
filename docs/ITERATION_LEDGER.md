@@ -5385,3 +5385,31 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 - **落地**：等 `bench-device`（8.6M 伪孪生，CPU vs MPS，batch 128–2048）结果，按其最大吞吐
   选 `(device, minibatch)`，再 `--resume ~/models/r70_align` 续训；`docs/R70_PAPER_ALIGN_CHANGES.md`
   「仍未对齐」段已同步为「12-06 更新 ②」。
+
+### 7. 12-06 01:05 设备吞吐实测（bench-device，8.6M 伪孪生）
+
+**先修工具**：`bench-device` 原先硬编码 `ahNet=false`（只测 256 维 LSTM）且 `makeTensors`
+不生成 `cardT/actT`，一跑 ahNet 就抛 `runtime_error`。已补 `--ah-net` 解析与
+`[B,312]`/`[B,864]` 稀疏张量构造，`-j8` 重编译通过。
+
+**空机实测**（`--iters 10`，训练已停、load 已空）：
+
+| batch | CPU train ms | CPU samples/s | MPS train ms | MPS samples/s | MPS/CPU |
+|---|---|---|---|---|---|
+| 128 | 457.0 | 280 | 158.1 | 810 | 2.9× |
+| 256 | 890.5 | 288 | 68.7 | 3,727 | 12.9× |
+| 512 | 1,729.2 | 296 | 124.6 | 4,109 | 13.9× |
+| 1024 | 3,402.5 | 301 | 186.5 | 5,491 | 18.2× |
+| 2048 | 6,634.8 | 309 | 339.8 | **6,027** | **19.5×** |
+
+forward（推理）：MPS batch 128 = 8.4 ms（**15,180 samples/s**）vs CPU 379.8 ms（337）⇒ **45×**。
+
+**归因**：CPU 上 8.6M 网络完全线性、无 batch 规模收益（恒 ~300 samples/s）；MPS 在
+batch≥256 才进入高吞吐区，**2048 最大**。⇒ 更新段应走 MPS + 大 minibatch。
+
+**裁决**：`--device mps --minibatch 2048 --workers 8` 重启。MPS+2048 冒烟已过
+（`device=mps`、`paper-strict: ON`、1 update 无 NaN、`kl 2.3e-03`、`pgLoss −0.0009`）。
+更新段 ~38 min → ~3 min，采样（CPU）成主项 ⇒ **~30 min/update，50 个 ≈ 1 天**（原估 2.6 天）。
+
+**遗留**：rollout 仍是逐决策 `batch=1` 的 CPU 推理；若改为批量推理可再吃到 MPS 的
+45× 推理优势，但属推理架构重构，本轮未做。

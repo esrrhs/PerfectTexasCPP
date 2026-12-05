@@ -479,6 +479,9 @@ int cmdBenchDevice(int argc, char** argv) {
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
+    // R70 12-06：bench 默认 ahNet=false ⇒ 测的是旧 LSTM 路径，与训练用的 8.6M
+    // 伪孪生网络完全不同。必须显式 --ah-net 才能测到真实网络的吞吐。
+    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     std::printf("torch %s | cpu_threads=%d | cuda=%d | mps=%d\n", TORCH_VERSION,
                 torch::get_num_threads(), int(torch::cuda::is_available()),
                 int(torch::mps::is_available()));
@@ -503,7 +506,14 @@ int cmdBenchDevice(int argc, char** argv) {
         torch::Tensor id = torch::randint(0, texas::kNumActions, {L},
                           torch::TensorOptions().dtype(torch::kLong).device(dev));
         torch::Tensor rq = torch::rand({B}, opts);
-        return std::make_tuple(node, seq, feat, sample, id, rq);
+        // R70 12-06：ahNet 的 forward 强制需要稀疏表征 cardT/actT，缺失会抛
+        // runtime_error；旧 LSTM 路径不需要，故按 mc.ahNet 生成。
+        torch::Tensor card, actT;
+        if (mc.ahNet) {
+            card = torch::rand({B, texas::kCardTensor}, opts);
+            actT = torch::rand({B, texas::kActTensor}, opts);
+        }
+        return std::make_tuple(node, seq, feat, sample, id, rq, card, actT);
     };
 
     std::printf("\n%-5s %6s %14s %14s\n", "dev", "batch", "forward ms", "train ms");
@@ -521,6 +531,8 @@ int cmdBenchDevice(int argc, char** argv) {
             auto& sample = std::get<3>(tup);
             auto& id = std::get<4>(tup);
             auto& rq = std::get<5>(tup);
+            auto& card = std::get<6>(tup);
+            auto& actT = std::get<7>(tup);
 
             auto sync = [&]() {
                 if (dev.type() == torch::kMPS) torch::mps::synchronize();
@@ -528,7 +540,7 @@ int cmdBenchDevice(int argc, char** argv) {
             };
             // 预热：第一次前向会触发内核编译/内存分配，不计入。
             for (int k = 0; k < 2; ++k) {
-                actor->forward(node, seq, feat, sample, id, rq);
+                actor->forward(node, seq, feat, sample, id, rq, card, actT);
                 sync();
             }
             // 吞吐口径：一段内不逐次同步（GPU 是异步队列），只在段末同步一次。
@@ -536,7 +548,7 @@ int cmdBenchDevice(int argc, char** argv) {
             sync();
             auto t1 = std::chrono::steady_clock::now();
             for (int k = 0; k < iters; ++k) {
-                actor->forward(node, seq, feat, sample, id, rq);
+                actor->forward(node, seq, feat, sample, id, rq, card, actT);
             }
             sync();
             const double fwdMs =
@@ -546,7 +558,7 @@ int cmdBenchDevice(int argc, char** argv) {
             sync();
             auto t2 = std::chrono::steady_clock::now();
             for (int k = 0; k < iters; ++k) {
-                auto logits = actor->forward(node, seq, feat, sample, id, rq);
+                auto logits = actor->forward(node, seq, feat, sample, id, rq, card, actT);
                 auto loss = logits.sum();
                 opt->zero_grad();
                 loss.backward();
