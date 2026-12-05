@@ -203,6 +203,22 @@ python3 tools/ext_report.py /tmp/ext_s1.csv /tmp/ext_s2.csv ...
 
 ---
 
+## 预训练权重（历史存档）
+
+历史检查点直接提交在仓库的 `checkpoints/` 目录下——权重由 git 自身跟踪（不用 LFS、不用 Release），
+与兄弟项目的 `checkpoints/` 布局一致。
+
+| 路径 | 内容 |
+|---|---|
+| `checkpoints/stn2/` | `actor0.pt`、`actor1.pt`、`actor_opt.pt`、`critic0.pt`、`critic1.pt`、`critic_opt.pt`、`README.md`（SHA-256 校验和、旧版命令行、兼容性说明） |
+
+**兼容性说明**：这是旧 LSTM 架构检查点，带全部辅助头、使用旧动作空间，没有 `meta.txt`，
+张量形状与当前 9 槽 `--ah-net` 网络不一致，`checkActionSpaceMeta()` 会直接拒绝加载。
+不要补写 `meta.txt` 强行加载——形状仍然对不上。要运行这套权重需切回对应的 R70 之前源码版本；
+此处仅作可复现性存档，不适用于当前训练 / 评测程序。
+
+---
+
 ## Command Line Arguments Reference
 
 | 参数 | 默认 | 说明 |

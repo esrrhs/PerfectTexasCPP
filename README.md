@@ -230,6 +230,25 @@ are often slower on MPS than on CPU — measure with `bench-device` before switc
 
 ---
 
+## Pretrained Weights (Legacy Archive)
+
+One historical checkpoint is committed directly to the repository under `checkpoints/` —
+weights are tracked by git itself (no LFS, no Release), matching the `checkpoints/` layout
+used by the sibling projects.
+
+| Path | Contents |
+|---|---|
+| `checkpoints/stn2/` | `actor0.pt`, `actor1.pt`, `actor_opt.pt`, `critic0.pt`, `critic1.pt`, `critic_opt.pt`, `README.md` (SHA-256 sums, legacy CLI invocation, compatibility notes) |
+
+**Compatibility:** this is a legacy LSTM checkpoint with auxiliary heads and the old action
+space. It has no `meta.txt`, its tensor shapes differ from the current 9-slot `--ah-net`
+network, and `checkActionSpaceMeta()` refuses to load it. Do not add a `meta.txt` to force
+loading — the shapes still will not match. Use the corresponding pre-R70 source revision to run
+these weights; they are archived for reproducibility only, not for the current training or
+evaluation binary.
+
+---
+
 ## Command Line Arguments Reference
 
 | Parameter | Default | Description |
