@@ -1,0 +1,312 @@
+# R70 改动文档：nb=9 动作空间与 AlphaHoldem 论文严格对齐
+
+> 状态：**待执行（文档先行）**。实验已全部停止（R66-61k 于 12-05 14:5x 经 `launchctl bootout`
+> + 进程核对，无训练/评测残留）。
+> 依据：AlphaHoldem（AAAI-22）原文 `/tmp/alphaholdem.txt` 第 141–211 行；用户 12-05 裁决
+> 「先停实验、严格对齐论文」；两项已锁定口径（见 §0.2）。
+> 读取顺序：本文 = **改什么/怎么改**；`docs/R70_EXECUTION_PLAN.md` = **按什么顺序跑、什么门禁**。
+
+## 0. 结论先行
+
+### 0.1 为什么必须改
+
+当前代码的动作空间是 19 槽（`fold / check-call / 16 个尺寸带 / all-in`），而
+`src/features.cpp:37-53` 的动作张量**早就是论文的 9 列**（`fold/check/call/0.5/0.75/1/1.5/2/allin`）。
+两者不是同一套语义：
+
+* 策略头输出 19 维，历史张量却按 9 列编码 ⇒ 网络看到的「合法动作掩码」和实际可采样的
+  动作槽不是一一对应；
+* 尺寸带内部可落任意金额（`amountInBand`），与论文固定 5 档不一致；
+* 旧检查点（R63/R65/R66/R68）全部建立在 19 槽上 ⇒ **动作空间重构后一律作废，从零训练**。
+
+R70 的目标只有一句话：**让动作、张量、网络、PPO、自对弈、训练规模六项与论文逐条对齐，
+并把无法对齐的算力项写进偏离登记表，而不是用调参掩盖。**
+
+### 0.2 已锁定的两项裁决
+
+1. **动作空间 nb=9**：`fold / check / call / all-in` 四槽分开 + 5 档加注
+   **0.5 / 0.75 / 1 / 1.5 / 2 倍底池**；删除 16 尺寸带与 R65 的 25BB 封顶。
+2. **规模**：本机硬跑论文规模（8.6M 参数、50k iterations、≈2.7B 手），接受 1–3 年；
+   不期待阶段性能结果，但每轮必须有可核对的健康读数与账本。
+
+## 1. 动作空间：`include/texas/hu.hpp` + `src/hu.cpp`
+
+### 1.1 常量与槽位（hu.hpp 第 37–71 行）
+
+改为：
+
+```cpp
+// 论文 nb=9：fold / check / call / 5 档加注 / all-in。
+constexpr int kMaxSizes = 5;
+constexpr int kNumActions = 9;
+
+constexpr int kSlotFold   = 0;
+constexpr int kSlotCheck  = 1;
+constexpr int kSlotCall   = 2;
+constexpr int kSlotSize0  = 3;   // 3..7 = 0.5/0.75/1/1.5/2 倍底池
+constexpr int kSlotAllIn  = 8;
+
+inline int slotOfSize(int i) { return kSlotSize0 + i; }
+inline bool isCheckCallSlot(int slot) { return slot == kSlotCheck || slot == kSlotCall; }
+// 0 = fold, 1 = check/call, 2 = raise/all-in；替换全项目 9 处三元表达式。
+inline int slotKind3(int slot) {
+    return slot == kSlotFold ? 0 : (isCheckCallSlot(slot) ? 1 : 2);
+}
+```
+
+约束：`kSlotAllIn == kNumActions - 1`，且槽位号与 `features.cpp` 的 9 列动作张量
+**列号完全一致**（fold=0, check=1, call=2, sizes=3..7, allin=8）。
+
+### 1.2 删除尺寸带切分（hu.cpp 第 20–80 行）
+
+删除 `bandEdges()` 及 `g_preflopBandCapMul` / `g_preflopBandMaxBB` 两个全局量；
+同时删除 hu.hpp 第 125/130 行的四个声明、main.cpp 第 221/223 行帮助文本与
+第 8051–8052 行解析。**R65 的 `--preflop-band-cap-mul` / `--preflop-band-max-bb` 不再存在**
+（固定 5 档下它们无意义；静默保留会让旧脚本「看起来生效」）。
+
+替换为固定档生成函数：
+
+```cpp
+// 论文 5 档：raiseTo = callTo + round(f * (pot + need))，f ∈ {0.5,0.75,1,1.5,2}。
+// 采用标准 NLHE 的 "pot-sized raise" 口径：跟注额 + f×(底池+跟注额)，
+// 与 Figure 3 的 "bet pot" 语义一致（翻前开牌 pot = 3BB）。
+// 低于 minRaiseTo 的档非法（跳过）；>= maxRaiseTo 的档交给 all-in 槽。
+int paperRaiseTos(const HUState& s, int p, int* out) {
+    const int need = toCall(s, p);
+    const int callTo = int(s.contrib[p]) + need;
+    const int lo = minRaiseTo(s, p);
+    const int hi = maxRaiseTo(s, p);
+    static constexpr double kF[5] = {0.5, 0.75, 1.0, 1.5, 2.0};
+    const double unit = double(s.pot()) + double(need);
+    int m = 0;
+    for (double f : kF) {
+        const int to = callTo + static_cast<int>(std::llround(f * unit));
+        if (to < lo) continue;
+        if (to >= hi) continue;
+        out[m++] = to;
+    }
+    return m;
+}
+```
+
+### 1.3 `legalMoves()`（hu.cpp 第 240–294 行）
+
+改成：
+
+```
+need > 0 : 发 kSlotFold + kSlotCall(kind=MK_CALL, to=callTo)
+need == 0: 只发 kSlotCheck(kind=MK_CHECK, to=contrib[p])   // 不再发 kSlotFold
+可加注时 : 发 m 个 kSlotSizeN，每个 toHi = mv.to（单点，不再有带）
+          再发 kSlotAllIn(kind=MK_ALLIN, to=toHi=maxTo)
+```
+
+`LegalMove.toHi` 字段保留，但对尺寸槽恒等于 `to`。这样全项目 30 余处
+`amountInBand(mv.to, lm[i].toHi, u)` 因为 `hi <= lo` 自动退化为恒等，
+**不需要改动调用点**；后续可单独清理。
+
+`kMaxHist=64`、`amountInBand()`、`makeRaise()`、`canRaiseTo()` 均不改。
+
+## 2. 41 处 `kSlotCheckCall` 引用：全链路语义修复
+
+统计（`grep -c`，9 文件 41 处）：
+
+| 文件 | 处数 | 处理方式 |
+|---|---:|---|
+| `src/main.cpp` | 11 | 匹配改 `isCheckCallSlot`；kind 映射改 `slotKind3`；标签按 `MK_CHECK/MK_CALL` 分流 |
+| `src/rollout.cpp` | 18 | 全部 `checkCall` lambda / `slotOfMove` / kind 映射 |
+| `tests/test_main.cpp` | 6 | 改 `isCheckCallSlot`，并按 §6 重写尺寸断言 |
+| `src/blueprint.cpp` | 1 | `AB_CHECK_CALL` 依局面发 check 或 call |
+| `src/slumbot.cpp` | 1 | 找 check/call 的循环 |
+| `src/turncfr.cpp` | 1 | 同上 |
+| `src/rivercfr.cpp` | 1 | 同上 |
+| `src/hu.cpp` | 1 | `legalMoves` 发槽 |
+| `include/texas/hu.hpp` | 1 | 槽位定义本身 |
+
+三类典型替换：
+
+```cpp
+// A. 找 check/call 动作（rollout 的 checkCall lambda、slumbot/turncfr/rivercfr/tests）
+if (isCheckCallSlot(lm[i].slot)) { ... }
+
+// B. 动作类型三元式（rollout.cpp:663/871/940、main.cpp:7637）
+const int kind = slotKind3(last.slot);
+
+// C. 行为克隆标签（main.cpp:4880）
+label = (m.kind == MK_CHECK) ? kSlotCheck : kSlotCall;
+```
+
+`main.cpp` 另需注意：
+
+* 1933/1947 打印：`isCheckCallSlot` 时按 `mv.kind` 打印 `check` 或 `call`；
+* 3795/4037/4091/4108：统计「过牌/跟注」概率时两槽都算；
+* 5008–5011 标签分布：`check` 与 `call` 分列或合并为 `check+call`（打印文案同步）；
+* 5090 `grp()`：`if (isCheckCallSlot(a)) return 1;`
+* 7547 `last.slot >= kSlotSize0` 语义不变（3..7 为尺寸；allin 仍算 bet）。
+
+`blueprint.cpp:220` 的抽象动作表没有局面参数时无法区分 check/call，
+`abstractToSlots()` 已有 `s`，应改为 `slot = (toCall(s, s.toAct) > 0) ? kSlotCall : kSlotCheck`。
+
+## 3. 动作张量与动作槽同源：`src/features.cpp`
+
+现状：`actOptionOf()` 用 `delta / potBefore` 最近邻映射 5 档；而 §1.2 的新动作是
+`delta = need + f×(pot+need)`。两者在「面对下注加注」时不一致（例如翻前 pot=150、
+need=50、f=1：新动作 delta=200，旧编码 200/150=1.33 → 落到 1.5 档）。
+
+修复（保证历史编码 = 策略槽）：
+
+1. `HistEntry` 增加 `int16_t needBefore = 0;`（仅内存，不序列化）；
+2. `applyMove()` 在改 `contrib` 之前取 `needBefore = toCall(s, p)`，传给 `pushHist()`；
+3. `actOptionOf(MoveKind, delta, potBefore, allin)` 增加 `needBefore` 参数：
+   加注档位用 `ratio = (delta - needBefore) / (potBefore + needBefore)`，
+   再对 `{0.5,0.75,1,1.5,2}` 取最近邻。全下仍固定 8。
+4. `features.cpp:127-145` 的当前合法掩码已经按 `MK_CHECK→1 / MK_CALL→2` 写，
+   保持不动；重构后它与槽位号逐位一致。
+
+这样 `slot i`、动作张量第 `i` 列、`legalMoves` 的第 `i` 槽三者同义，不再靠两套映射。
+
+## 4. 网络规模 8.6M
+
+论文：8.6M = **1.8M Conv + 6.8M FC**。当前默认 16/32/64 + hidden 256 ≈ **0.55M**。
+
+选定配置（解析式校准，误差 +0.4%）：
+
+```
+--ah-net --conv-w1 96 --conv-w2 192 --conv-w3 384 --hidden 912
+```
+
+| 部分 | 计算 | 参数量 |
+|---|---|---:|
+| Card Conv1/2/3 | 6→96→192→384 | 835,296 |
+| Act Conv1/2/3 | 24→96→192→384 | 850,848 |
+| Conv 小计 | | **1,686,144**（论文 1.8M） |
+| FC 主干 l1..l4+head | 3092→912→912→912→1824→1 | 6,153,265 |
+| 辅助头（eq/opp/range 残差） | aux/opp/rng | 790,405 |
+| FC 小计 | | **6,943,670**（论文 6.8M） |
+| **Actor 合计** | | **8,629,814 ≈ 8.63M** |
+
+落地方式：
+
+* **不改 `ModelConfig` 全局默认**（否则旧 LSTM 命令全部变形）；
+* 训练/评测脚本显式传上面 5 个参数；
+* `eval` / `match` / `slumbot` 目前**只解析 `--hidden`，不解析 `--conv-w1/2/3`**
+  （`policy-stats` 已解析）⇒ 必须补齐，否则 8.6M 检查点形状不符、加载失败；
+* 训练启动日志必须打印实际参数量（新增一行 `actor params: 8629814`），作为「确实是论文规模」的硬证据。
+
+> 偏离：论文 8 卡各 2048 的 batch 与 8.6M 是同一套；我们的 critic 与 actor 参数独立，
+> 训练期总参数 ≈2×。论文未说明 critic 是否共享主干，此项登记为偏离，不擅自改结构。
+
+## 5. PPO 超参（`include/texas/ppo.hpp` + 训练命令）
+
+| 项 | 论文 | 当前 | R70 动作 |
+|---|---|---|---|
+| 折扣 γ | **0.999** | `1.0` | 改默认值为 `0.999f`（ppo.hpp:33） |
+| GAE λ | 0.95 | 0.95 | 不变 |
+| clip ε | 0.2 | 0.2 | 不变 |
+| Trinal δ1 | **3** | 默认 0（关） | 训练命令加 `--trinal-clip 3` |
+| 价值截断 δ2/δ3 | 双方已投入筹码 0..20,000 | `--value-clip`，实现为 `clamp(R, −我方, +对方)` | 训练命令加 `--value-clip`（实现已核对，无需改） |
+| Adam lr | **3e-4** | 默认 1e-3 | 命令加 `--lr 3e-4` |
+| 熵奖励 | 论文未提 | 默认 0.01 | 命令加 `--entropy 0`（不在论文损失里） |
+| minibatch | 2048/GPU，总 16,384 | CPU 128 | 单机取 `--minibatch 512`，登记为算力偏离 |
+
+## 6. K-Best Self-Play（论文 Algorithm 2）
+
+现状：历史池 = `recent(8) + archive(16)`；PFSP 权重；主门依赖 `champion`（best metric）
+与脚本对手（solid/rule/random）。论文：**历史版本池按 ELO 选 K 个最优，主智能体只与
+这 K 个采样；池中不含脚本机器人**。
+
+改动：
+
+1. `Snapshot` 增加 `double elo = 1500.0;`，历史池增加 `std::vector<double> elo` 与
+   `std::vector<int> bestIdx`（按 ELO 降序的前 K 个）。
+2. `--league-auto` 的循环赛改为**全池 round-robin**（主策略 + 所有快照）：
+   每对 `--league-rr-hands` 手（默认 200，配对发牌），按标准 Elo（K=16，scale=400）
+   更新双方分数。池 24 个成员 ≈ 276 对 × 200 手 ≈ 5.5 万手/次，按当前吞吐约 4 分钟。
+3. 对手抽样改为：`--k-best K`（默认 8）内按 Elo **均匀**抽（论文未给权重；PFSP 关闭）。
+   纯自对局占比 `--historical-prob` 之外的部分由当前策略补齐。
+4. 训练期**不再采样脚本对手**：`--rule-prob 0 --random-prob 0 --solid-prob 0
+   --champion-prob 0 --extra-opponent-prob 0`。solid/rule/random 仅保留在
+   `match`/验收脚本里做机制锚点，**不参与训练、不做模型选择**。
+5. `--champion-prob` 通路保留但 R70 关闭（论文无 champion 概念）。
+
+## 7. 训练规模与吞吐
+
+论文：50,000 iterations；每 iteration 8×128×128 = 131,072 样本；总 6.5B 样本 ≈ 2.7B 手；
+8×Titan V 3 天。
+
+R70 命令（示例，脚本封装）：
+
+```
+perfecttexas train --ah-net --shared-actor \
+  --hidden 912 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 \
+  --minibatch 512 --games 54000 \
+  --updates 50000 --workers 6 \
+  --league-auto --k-best 8 --league-rr-hands 200 \
+  --historical-prob 0.9 --rule-prob 0 --random-prob 0 --solid-prob 0 \
+  --out ~/models/r70_paper
+```
+
+* `--games 54000` × 50,000 ≈ **2.7B 手**；每 update 的决策数即本机的「iteration 样本量」，
+  与论文 131,072 的差异按实测决策/手记录。
+* 本机 ~250 手/秒（小网络实测）→ 2.7B ≈ **125 天**；8.6M 网络在 CPU 上采样更慢，
+  实际可能在 **1–3 年**。这是已知且经用户接受的代价，**不通过缩小网络/减少手数绕过**。
+* P1 阶段必须先实测 100 updates 的 `hands/s` 与 `upd/s`，把 ETA 写进账本再开长跑。
+
+## 8. 测试改动（`tests/test_main.cpp`）
+
+必须重写/新增：
+
+1. 第 1354–1379 行「带首尾相接」→ 改为：每个尺寸槽 `to == toHi`；严格单调；
+   全部 `>= minRaiseTo` 且 `< maxRaiseTo`；尺寸槽数 `<= kMaxSizes`；all-in 槽
+   `to == toHi == maxRaiseTo`。
+2. 第 1381–1399 行「可达金额连续」→ 删除连续性断言；改为「可达金额恰为固定档位集合」，
+   并验证翻前首个决策 = `{200,250,300,400,500}`（pot=150, need=50, callTo=100）。
+3. 第 1401–1420 行 `amountInBand`：保留单调性测试，新增 `lo==hi` 恒等断言。
+4. 新增：
+   * `need>0` 时 `fold/call` 同时出现，`need==0` 时只有 `check`、无 `fold/check-call` 双发；
+   * 9 个槽位号与 `features.cpp` 的 option 编号逐位相等（构造 `LegalMove` 断言）；
+   * 历史动作张量编码：翻前「pot raise」写入第 5 列（3+2），而不是 1.5 档；
+   * 41 处引用的编译级回归（`isCheckCallSlot` 覆盖 check 与 call）。
+5. 第 150/165/205/345 行的 `kSlotCheckCall` 查找改为 `isCheckCallSlot`。
+
+## 9. 产物与兼容性
+
+* **旧检查点全部作废**：动作空间 19→9、槽位 1→1/2 拆分，权重形状与语义都不兼容。
+  `build/`、`build_r65/`、`build_r66/`、`build_r68/` 保留仅作审计，不参与 R70。
+* 新建 `build_r70/` 独立构建；不改动旧 build 目录。
+* `--resume` 旧 ahNet 检查点必须在启动时**显式拒绝并说明动作空间不兼容**，
+  而不是加载后输出垃圾策略（在 `mc.ahNet && resume` 守卫里加 `kNumActions` 版本探针，
+  例如检查 `head` 的输入维/输出维是否为 9）。
+
+## 10. 验收清单（P0，全过才允许开训）
+
+- [ ] `cmake --build build_r70 -j` 零错误；
+- [ ] `build_r70/perfecttexas_tests` 全绿（含 §8 新断言）；
+- [ ] `--help` 中已无 `--preflop-band-*`；
+- [ ] 50 手冒烟（论文网络）启动日志打印 `actor params: 8629814`；
+- [ ] 冒烟日志中 `gamma=0.999`、`trinalDelta1=3`、`valueClip=1`、`entropy=0`、`lr=3e-4`；
+- [ ] `policy-stats` 输出的 9 槽直方图包含 check 与 call 两列；
+- [ ] 单测覆盖翻前 5 档金额 `{200,250,300,400,500}`；
+- [ ] 所有旧脚本中的 16 带/`--preflop-band-*` 参数已删除或报错。
+
+## 11. 偏离登记表（必须随代码一起提交）
+
+| 项 | 论文 | R70 本机 | 理由 / 处置 |
+|---|---|---|---|
+| 硬件 | 8×Titan V + 64 核 | 单机 CPU（10 核） | 用户裁决本机硬跑；ETA 1–3 年 |
+| 总样本 | 6.5B / 2.7B 手 | 同（`--games 54000 × 50000`） | 不改规模 |
+| 网络 | 8.6M（1.8M conv + 6.8M FC） | 8.63M（1.69M + 6.94M） | 解析式校准，误差 +0.4% |
+| critic | 未说明 | actor 独立 critic，总参 ≈2× | 不改结构，登记 |
+| minibatch | 2048/GPU，总 16384 | 512 | CPU 内存/吞吐；只影响更新节奏 |
+| 熵奖励 | 未提 | 0 | 严格按论文损失；不为稳定偷偷加 |
+| 五档公式 | 正文未给 | `callTo + f×(pot+need)` | 标准 pot-sized raise 口径；张量编码同步 |
+| K-Best 抽样 | Elo 前 K | Elo 前 K，均匀采样 | 论文未给抽样权重；PFSP 关闭 |
+| 对手池 | 仅历史版本 | 历史版本 + 少量纯自对局 | 主策略需保持在池中；脚本对手全部移出训练 |
+| 评测 | vs Slumbot 200k 手 +111.56 mbb/h | 外部通道 ~1,160 手/小时 | 200k 手 ≈7.2 天，P4 按通道能力执行 |
+
+## 12. 不做的事
+
+* 不折不扣重写推理引擎（`applyMove/payoff/权益` 已与 ACPC 规则一致）；
+* 不保留 16 带兼容层、不写「旧槽位映射到新槽位」的桥（会掩盖语义错误）；
+* 不因为训练不稳就改 lr/clip/熵/网络尺寸——只允许修 bug 恢复论文规格；
+* 不在 R70 期间并行跑任何旧配方臂（10 核全部给 R70 采样）。
