@@ -5372,3 +5372,16 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 
 - 未删本机 `~/models/stn2`（保留作对外读数基线与潜在 H2H 对照；仓库内已不含任何权重）。
 - 未改任何论文超参（lr / clip / γ / λ / δ / 熵 / 网络尺寸 / 手数一律不动）；未降规模换速度。
+
+### 6. 12-06 01:00 追加裁决：训练超参放宽（模型不变）
+
+用户原话：「**训练可以不严格和论文一样，参数一样模型一样就行**」。
+
+- **严格不变**：模型结构与参数量（actor **8,602,098**、9 槽、hidden 1,019、conv 96/192/384、
+  Trinal-Clip δ1=3、γ=0.999、lr 3e-4、clip 0.2、value-clip、熵 0）。
+- **放开**：`--minibatch`、`--epochs`、`--device`、`--workers` 等训练细节，按实测吞吐调整。
+- **依据**：本机单机 CPU 与论文 8×Titan V 的吞吐差约 860×；硬守 minibatch 512 / epochs 4
+  只换来 7 年 ETA。模型不变时的训练细节属工程选择，不构成算法偏离。
+- **落地**：等 `bench-device`（8.6M 伪孪生，CPU vs MPS，batch 128–2048）结果，按其最大吞吐
+  选 `(device, minibatch)`，再 `--resume ~/models/r70_align` 续训；`docs/R70_PAPER_ALIGN_CHANGES.md`
+  「仍未对齐」段已同步为「12-06 更新 ②」。
