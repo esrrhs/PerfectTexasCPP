@@ -7,6 +7,8 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# 固定 LibTorch 2.5.1：与 README「构建与测试」和本机验证过的版本一致。
+# 注意：不要改成 pip install torch——最新版 torch 要求 C++20，本项目是 C++17。
 jobs:
   test:
     name: ${{ matrix.name }}
@@ -18,8 +20,10 @@ jobs:
         include:
           - name: Ubuntu Linux (GCC)
             os: ubuntu-latest
+            libtorch: https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.5.1%2Bcpu.zip
           - name: macOS (AppleClang / CPU)
             os: macos-latest
+            libtorch: https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.5.1.zip
 
     steps:
       - uses: actions/checkout@v4
@@ -30,33 +34,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
-      # 用 pip 的 CPU 版 torch 提供 LibTorch（与兄弟项目 PerfectDouCPP / PerfectPaoCPP 同一套做法）
-      - name: Install PyTorch (LibTorch)
+      - name: Fetch LibTorch 2.5.1
         shell: bash
         run: |
+          curl -fsSL -o "$RUNNER_TEMP/libtorch.zip" "${{ matrix.libtorch }}"
+          unzip -q "$RUNNER_TEMP/libtorch.zip" -d "$RUNNER_TEMP"
+          test -d "$RUNNER_TEMP/libtorch/lib"
+          echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/libtorch" >> "$GITHUB_ENV"
           if [[ "${{ runner.os }}" == "Linux" ]]; then
-            pip install torch --index-url https://download.pytorch.org/whl/cpu
+            echo "LD_LIBRARY_PATH=$RUNNER_TEMP/libtorch/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           else
-            pip install torch
-          fi
-          TORCH_DIR=$(python -c "import torch; print(torch.utils.cmake_prefix_path)")
-          echo "CMAKE_PREFIX_PATH=$TORCH_DIR" >> "$GITHUB_ENV"
-          echo "Torch cmake path: $TORCH_DIR"
-
-          TORCH_LIB=$(python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
-          if [[ "${{ runner.os }}" == "Linux" ]]; then
-            echo "LD_LIBRARY_PATH=$TORCH_LIB:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
-          else
-            echo "DYLD_LIBRARY_PATH=$TORCH_LIB:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+            echo "DYLD_LIBRARY_PATH=$RUNNER_TEMP/libtorch/lib:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           fi
 
       - name: Configure CMake
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/libtorch"
 
       - name: Build
         run: cmake --build build -j 2
