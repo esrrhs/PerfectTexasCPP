@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu Linux (GCC)
+            os: ubuntu-latest
+          - name: macOS (AppleClang / CPU)
+            os: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      # 用 pip 的 CPU 版 torch 提供 LibTorch（与兄弟项目 PerfectDouCPP / PerfectPaoCPP 同一套做法）
+      - name: Install PyTorch (LibTorch)
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            pip install torch --index-url https://download.pytorch.org/whl/cpu
+          else
+            pip install torch
+          fi
+          TORCH_DIR=$(python -c "import torch; print(torch.utils.cmake_prefix_path)")
+          echo "CMAKE_PREFIX_PATH=$TORCH_DIR" >> "$GITHUB_ENV"
+          echo "Torch cmake path: $TORCH_DIR"
+
+          TORCH_LIB=$(python -c "import os, torch; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            echo "LD_LIBRARY_PATH=$TORCH_LIB:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          else
+            echo "DYLD_LIBRARY_PATH=$TORCH_LIB:${DYLD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Configure CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j 2
+
+      # R70 基线：49,876 条断言、0 失败（含 9 槽动作空间 / paperStrict / 旧检查点拒绝）
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure --timeout 3600

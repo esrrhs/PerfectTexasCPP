@@ -1,7 +1,10 @@
 # PerfectTexasCPP
 
+[![CI](https://github.com/esrrhs/PerfectTexasCPP/actions/workflows/ci.yml/badge.svg)](https://github.com/esrrhs/PerfectTexasCPP/actions/workflows/ci.yml)
 [![Language](https://img.shields.io/badge/language-C%2B%2B17-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B17)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](https://github.com/esrrhs/PerfectTexasCPP)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/esrrhs/PerfectTexasCPP)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Last commit](https://img.shields.io/github/last-commit/esrrhs/PerfectTexasCPP)](https://github.com/esrrhs/PerfectTexasCPP/commits/main)
 
 单挑无限注德州（Heads-Up No-Limit Hold'em）的**自对局强化学习**引擎：规则、特征、网络、采样、
 PPO 更新、外部评测全部用**纯 C++17 + LibTorch** 实现，核心循环零 Python。按
@@ -190,6 +193,10 @@ cmake --build build -j
 R70 严格模式的单测基线：**49,876 条断言、0 失败**（含 9 槽动作空间、5 档金额
 `{200,250,300,400,500}`、动作张量与槽同源、`paperStrict` 只收单座位样本、旧 19 槽检查点拒绝）。
 
+**CI**（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）：每次 push / PR 在
+Ubuntu（GCC）与 macOS（AppleClang）上各跑一遍——用 pip 的 CPU 版 torch 提供 LibTorch，
+`cmake --build` 全量编译后由 `ctest` 执行同一套单测。
+
 ## 八、命令速查
 
 ```bash
@@ -253,4 +260,4 @@ python3 tools/ext_report.py /tmp/ext_s1.csv ...
 
 ---
 
-未声明开源许可证（无 `LICENSE` 文件）。
+**License**：[MIT](LICENSE) © 2026 esrrhs
