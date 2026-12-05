@@ -16,7 +16,7 @@
 #   必须满足的条件。`--same-seed` 保留给「管线一致性自检」（应逐位复现训练内读数）。
 #
 # 与 tools/fastloop.sh / ~/models/r59_h2h.sh 的差异（两处会让 R63 验收失效）：
-#   1. 旧脚本 cd 到已不存在的 /Users/mingming/project/PerfectTexasCPP（仓库已改名 TexasMCCFR）；
+#   1. 旧脚本 cd 到当时已不存在的 /Users/mingming/project/PerfectTexasCPP（那次改名后路径失效；12-05 已改回此名）；
 #   2. 旧脚本不传 --ah-net，R63 各臂是 AlphaHoldem ConvNet 表征，不传会加载失败/空跑。
 #   H2H 的 B 侧是旧 LSTM stn2，按 main.cpp:1639 的守卫**不能**传 --b-ah-net（--ah-net 不得外溢）。
 set -u
@@ -27,7 +27,7 @@ BASE=${3:-$HOME/models/stn2}
 H2H_SEED=${4:-717171}
 ANCHOR_SEED=${5:-818181}
 
-ROOT=/Users/mingming/project/TexasMCCFR
+ROOT=/Users/mingming/project/PerfectTexasCPP
 BIN="$ROOT/build/perfecttexas"
 LOG="$HOME/models/${TAG}_accept.log"
 TMP="$HOME/models/${TAG}_h2h16k.csv"

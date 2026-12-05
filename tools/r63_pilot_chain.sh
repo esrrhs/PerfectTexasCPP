@@ -13,7 +13,7 @@
 # 防事故（继承 m6/r62/p0 教训）：launchd KeepAlive + 幂等续跑 + 连败 5 次自停 + 完成出报告。
 set -u
 
-ROOT=/Users/mingming/project/TexasMCCFR
+ROOT=/Users/mingming/project/PerfectTexasCPP
 BIN="$ROOT/build/perfecttexas"
 OUT="$HOME/models/r63_pilot"
 LOG="$HOME/models/r63_pilot_chain.log"

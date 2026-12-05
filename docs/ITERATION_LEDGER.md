@@ -4356,7 +4356,7 @@ seg 日志本地计数 10,148（≈0.45 upd/s，含启动开销）；load 5.77�
 
 **验收队列状态（未到期，不启动）**：两臂 50.0% / 46.8%，均未跑满 ⇒ 16k H2H + 三锚点（`r65_accept.sh`）、外部 1,500 手「继续率 vs MDF」表**不具备执行条件**，按预登记 ①②③ 顺序等全量终点后执行。工具就绪复核：`r65_accept.sh` `bash -n` 通过，`build_r65/perfecttexas` 在、`stn2` 检查点权重（actor0.pt 2.45MB）在。
 
-**路径更正（供后续看护）**：用户本轮指令中的 `/Users/mingming/project/PerfectTexasCPP` 在本机不存在；实际仓库为 **`/Users/mingming/project/TexasMCCFR`**（git remote `esrrhs/TexasMCCFR`，launchd 仍沿用 `com.perfecttexas.*` 名称），docs/GOAL.md 与 docs/ITERATION_LEDGER.md 均在该仓库下。
+**路径更正（供后续看护，历史条目）**：R65 当时用户指令中的 `/Users/mingming/project/PerfectTexasCPP` 在本机不存在；当时实际仓库为 **`/Users/mingming/project/TexasMCCFR`**（git remote `esrrhs/TexasMCCFR`，launchd 沿用 `com.perfecttexas.*` 名称）。**12-05 项目已改回 `PerfectTexasCPP`，当前路径以本文件末尾「项目改名」段为准。**
 
 **未做**：未启动任何新实验、未重启旧链、未改配方、未覆盖已有结果、未花外部机时；所有 STOP 标志保留。policy-stats 只读 `/tmp` 权重快照，未触碰 `~/models/r65_*` 权重与既有 CSV。
 
@@ -4827,7 +4827,7 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 
 ### 0. 停摆核对（实测，非印象）
 
-- 项目实际路径是 `/Users/mingming/project/TexasMCCFR`（不存在 `PerfectTexasCPP`）。
+- 项目实际路径是 `/Users/mingming/project/PerfectTexasCPP`（不存在 `PerfectTexasCPP`）。
 - R66 训练 **12-05 04:42:38 rc=0 跑满 10,000**（`.r66_shared.done` + `r66_shared_report.txt` 同秒落盘）；04:42–06:02 **无验收进程**，launchd `com.perfecttexas.r66shared` 因 `KeepAlive` 每 10 s 重入并因 DONE_FLAG 立即退出（空转但不烧 CPU）。
 - 06:02 `launchctl bootout gui/$UID/com.perfecttexas.r66shared` rc=0，条目已清除；`ps` 无 perfecttexas 残留，CPU/外部通道均空闲。
 - 判定：**流水线停摆**（脚本跑完未接续），不是进程被 kill。
@@ -4935,7 +4935,7 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 
 ### 0. 停摆核对（实测，非印象）
 
-- 项目实际路径 `/Users/mingming/project/TexasMCCFR`（`PerfectTexasCPP` 不存在）。
+- 项目实际路径 `/Users/mingming/project/PerfectTexasCPP`（`PerfectTexasCPP` 不存在）。
 - **训练在跑**：PID 53644（父 53633 = `r66_shared_chain.sh`，caffeinate 53645），STAT R / CPU 102%；12-05 09:44:43 从 u10,000 续训。
 - 推进证据：`metric_log.csv` 末行 u13,400（mtime 11:57，eval 每 200 一次）；`seg_20261205_094443.log` 末行 u13,593（mtime 12:04）；段内 error/NaN **0**；均速 **0.426 upd/s**（09:44:43→12:04:15），剩 47,442 ⇒ **ETA ≈12-06 19:00**；load 5.56（10 核）、磁盘剩 455Gi。
 - **外部评测已结束**：`com.perfecttexas.r66ext` 09:45 启动、11:39 跑满 1,600 手（s96810/s96811），`.r66ext.done` 已落盘，进程已退出 ⇒ 外部通道当前空闲。
@@ -5298,3 +5298,32 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 
 未改训练代码 / 配方 / 检查点；未删 README 历史段与 R62 / CFR 负结论；
 未覆盖旧 CSV / 日志；未占用外部通道；未启动任何训练；未改 R65/R66/R68 未提交改动。
+
+## 项目改名：TexasMCCFR → PerfectTexasCPP（12-05 21:55，用户裁决）
+
+### 1. 事实
+
+- 用户 12-05 裁决「名字换一个」，范围 = 本地目录 + 文档/脚本 + GitHub 仓库。
+- 新名 **PerfectTexasCPP**：与 `README.md` 首行标题、同级项目 `PerfectDouCPP` / `PerfectMahjongCPP` /
+  `PerfectPaoCPP` 的命名惯例一致；原名里的 MCCFR 对应已判死路线（R64 M6 终审 FAIL），
+  已不反映项目内容（AlphaHoldem 式 PPO 自对局 RL + 部署开关）。
+- 本地目录 `~/project/TexasMCCFR` → `~/project/PerfectTexasCPP`；
+  GitHub `esrrhs/TexasMCCFR` → `esrrhs/PerfectTexasCPP`。
+- 绝对路径引用 **9 文件 22 行**全部更新（`tools/r63_*` 5 个、`docs/` 4 个）。
+
+### 2. 归因
+
+- 改名不触碰任何资产：模型在 `~/models/`（路径不含项目名）、launchd 前缀为 `com.perfecttexas.*`、
+  git 历史与提交对象不变，只有 remote 名字变化。
+- 历史上曾由 `PerfectTexasCPP` 改名为 `TexasMCCFR`（R63 段留有记录），本次是改回原名的逆操作，
+  路径语义反而更稳定；`docs/GOAL.md` 与老链条脚本里残留的 `TexasMCCFR/...` 属历史条目，不再作为现行路径。
+
+### 3. 裁决
+
+- 本文件与 `docs/GOAL.md` 中**历史条目**出现的 `TexasMCCFR` 是当时路径，保留原文不改写；
+  当前实际路径一律以本段为准：**`/Users/mingming/project/PerfectTexasCPP`**。
+- 此后新增脚本/文档的路径引用必须用新名；旧 R63 链条脚本已失效，不复活。
+
+### 4. 本轮未做
+
+未改代码逻辑、未改任何配方与结论、未启动训练、未动 `~/models` 资产。

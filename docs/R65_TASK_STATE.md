@@ -22,7 +22,7 @@
 
 ## 环境理解
 
-- 仓库 = `/Users/mingming/project/TexasMCCFR`（git，最新提交 `e6505e0` R63 P1-L 尺子审计）。
+- 仓库 = `/Users/mingming/project/PerfectTexasCPP`（git，最新提交 `e6505e0` R63 P1-L 尺子审计）。
 - 流程文件：`docs/GOAL.md`（状态机/队列）、`docs/ITERATION_LEDGER.md`（账本，3573+ 行）、
   `docs/R63_EXECUTION_PLAN.md`（P0/P1/P2 分步与止损线）。
 - 训练三臂在跑（launchd）：main（`~/models/r63_pilot`，PID 28486）、C（`r63_armC`，31842）、

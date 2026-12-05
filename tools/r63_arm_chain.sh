@@ -12,7 +12,7 @@
 set -u
 
 ARM=${1:?用法: r63_arm_chain.sh <B|C|E>}
-ROOT=/Users/mingming/project/TexasMCCFR
+ROOT=/Users/mingming/project/PerfectTexasCPP
 BIN="$ROOT/build/perfecttexas"
 BASELINE=/Users/mingming/models/stn2
 TARGET_UPDATES=390625   # = 200M 手

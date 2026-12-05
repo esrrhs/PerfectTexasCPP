@@ -9,7 +9,7 @@
 # 跳段逻辑会拿旧候选的段当新候选的段（既污染又误判）。
 #
 # 与旧 12k 脚本（r61/r62/m6）的差异（两处已修）：
-#   1. 二进制/工作目录改用 TexasMCCFR/build/perfecttexas（旧脚本硬编码不存在的
+#   1. 二进制/工作目录改用 PerfectTexasCPP/build/perfecttexas（旧脚本硬编码不存在的
 #      PerfectTexasCPP/build_rl）。
 #   2. 首段停闸的 EV 提取不再用 `grep -oP`（本机 BSD grep 不支持 -P，会让停闸
 #      静默失效），改用 python3 正则。
@@ -20,7 +20,7 @@ CKPT=${1:?用法: r63_p2_ext_chain.sh <CKPT_DIR> <TAG> [SEED_BASE]}
 TAG=${2:?用法: r63_p2_ext_chain.sh <CKPT_DIR> <TAG> [SEED_BASE]}
 SEED_BASE=${3:-96701}
 
-ROOT=/Users/mingming/project/TexasMCCFR
+ROOT=/Users/mingming/project/PerfectTexasCPP
 BIN="$ROOT/build/perfecttexas"
 BASE="$HOME/models/ext_stn2"
 LOG="$HOME/models/${TAG}_12k_chain.log"
@@ -57,7 +57,7 @@ for i in $(seq 0 $((SEGS-1))); do
   if [ "$s" = "$START_SEED" ]; then
     EV=$(python3 - "$csv" <<'PY'
 import sys, subprocess, re, os
-root = "/Users/mingming/project/TexasMCCFR"
+root = "/Users/mingming/project/PerfectTexasCPP"
 out = subprocess.run(["python3", f"{root}/tools/ext_report.py", sys.argv[1]],
                      capture_output=True, text=True).stdout
 m = re.search(r"点估计\s+(-?[0-9.]+)", out)

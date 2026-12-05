@@ -119,7 +119,7 @@ P2 归因的核心不是尺寸，而是「学成对宽范围摊牌」（大池�
 
 ```zsh
 # 1) 打补丁 → 独立构建目录（不碰 build/）
-cd /Users/mingming/project/TexasMCCFR
+cd /Users/mingming/project/PerfectTexasCPP
 cmake -B build_r65 -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$HOME/libtorch
 cmake --build build_r65 -j4
 

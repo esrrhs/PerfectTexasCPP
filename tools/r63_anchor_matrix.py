@@ -12,7 +12,7 @@ import subprocess
 import sys
 from statistics import mean
 
-BIN = "/Users/mingming/project/TexasMCCFR/build/perfecttexas"
+BIN = "/Users/mingming/project/PerfectTexasCPP/build/perfecttexas"
 CK = {
     "main": ("/Users/mingming/models/r63_pilot/best", True),
     "C": ("/Users/mingming/models/r63_armC/best", True),
