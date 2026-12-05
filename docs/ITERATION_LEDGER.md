@@ -5413,3 +5413,28 @@ batch≥256 才进入高吞吐区，**2048 最大**。⇒ 更新段应走 MPS + 
 
 **遗留**：rollout 仍是逐决策 `batch=1` 的 CPU 推理；若改为批量推理可再吃到 MPS 的
 45× 推理优势，但属推理架构重构，本轮未做。
+
+### 8. 12-06 02:10 MPS rollout 实测：慢 29%，否决
+
+- **改动**：新增 `--mps-rollout` 开关（默认关闭）。`runBatch` 里 actor/critic 的 forward
+  改走设备副本（复用 `trainActor`/`trainCritic`），全局 `std::mutex` 串行；
+  输入 tensor 先 `.to(mps)`、输出 `.cpu()`。
+- **实测**（4,000 手、`--eval-every 0` 关评测、OMP/MKL=1、8 workers、minibatch 2048）：
+
+  | 组 | wall time |
+  |---|---|
+  | CPU rollout（默认） | **24.45 s** |
+  | MPS rollout（`--mps-rollout`） | **31.65 s（+29%）** |
+
+  日志已确认开关生效（`rollout forward: 设备侧（mps，串行锁）`），不是没传参数。
+- **归因**：每轮 H2D/D2H 拷贝 + 8 个 worker 争一把 mutex 串行化 + rollout 每轮 batch 偏小
+  （bench 里 MPS 要 batch≥512 才明显领先，128 时只有 2.9×）。
+- **裁决**：开关保留但**默认关闭**，训练脚本不启用。CPU rollout 继续。
+
+- **顺带发现的真问题（下一个优化点）**：4,000 手 = 24.45 s（≈160–286 hands/s，含 1 次更新），
+  而 54,000 手实测要 16 min（≈56 hands/s）。**规模 ×13.5、耗时 ×40** ⇒ 大样本下有显著的
+  非线性开销，疑因 8 个 worker **静态均分** 6,750 局/人、牌局长度差异导致收尾阶段大量线程空闲
+  （尾延迟），外加 RSS 涨到 6–7 GB 的内存压力。**该查负载均衡，而不是 GPU。**
+
+> 教训（与 §7 的 Trinal-Clip 事件并列）：**任何性能结论必须用真实规模验证**。
+> 4,000 手上的「160+ hands/s」不能外推到 54,000 手，两者差 40 倍。

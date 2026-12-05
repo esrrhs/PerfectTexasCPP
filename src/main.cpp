@@ -937,6 +937,18 @@ int cmdTrain(int argc, char** argv) {
         if (device.type() == torch::kCUDA) torch::cuda::synchronize();
     }
 
+    // 12-06 perf（--mps-rollout）：让 rollout 的 actor/critic forward 也走设备侧。
+    // 设备副本在每轮更新后由 syncBackToCpu 写回 CPU models，所以下一次采样开始前
+    // 它们与 models 权重一致，可直接复用，无需额外同步。
+    // 收益依据：bench-device 显示 MPS batch2048 forward 比 CPU 单线程快 45×，
+    // train 快 15.4×；而 CPU 侧 profile 里 33% 耗在 NNPACK 的卷积核重打包。
+    if (onDevice && hasFlag(argc, argv, "--mps-rollout")) {
+        texas::setRolloutDeviceInfer(&trainActor[0], &trainActor[1], &trainCritic[0],
+                                     &trainCritic[1], device);
+        std::printf("rollout forward: 设备侧（%s，串行锁）\n",
+                    device.type() == torch::kMPS ? "mps" : "cuda");
+    }
+
     // 每轮更新后把设备副本写回 CPU 行动模型；MPS/CUDA 先同步再拷，避免读到
     // 还没算完的队列。权重只有 ~10MB，开销远小于一轮 rollout。
     auto syncBackToCpu = [&]() {

@@ -19,6 +19,39 @@
 
 namespace texas {
 
+// 12-06 perf：rollout forward 的设备侧推理（见 rollout.hpp 的说明）。
+// 全局一把锁串行化 MPS 调用；牌局逻辑仍由各 worker 线程并行。
+namespace {
+struct RolloutDevInfer {
+    std::mutex mtx;
+    const nn::ActorImpl* actor[2] = {nullptr, nullptr};
+    const nn::CriticImpl* critic[2] = {nullptr, nullptr};
+    torch::Device dev{torch::kCPU};
+} gRolloutDevInfer;
+}  // namespace
+
+void setRolloutDeviceInfer(const nn::Actor* a0, const nn::Actor* a1,
+                           const nn::Critic* c0, const nn::Critic* c1,
+                           const torch::Device& dev) {
+    std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
+    gRolloutDevInfer.actor[0] = a0 ? a0->get() : nullptr;
+    gRolloutDevInfer.actor[1] = a1 ? a1->get() : nullptr;
+    gRolloutDevInfer.critic[0] = c0 ? c0->get() : nullptr;
+    gRolloutDevInfer.critic[1] = c1 ? c1->get() : nullptr;
+    gRolloutDevInfer.dev = dev;
+}
+
+inline bool rollDevReady(int seat) {
+    return gRolloutDevInfer.dev.type() != torch::kCPU &&
+           gRolloutDevInfer.actor[seat] != nullptr;
+}
+
+// rangeEqT 在关闭 rangeEq 时是 undefined tensor，直接 .to() 会抛，必须保留未定义。
+inline torch::Tensor rollToDev(const torch::Tensor& t) {
+    return t.defined() ? t.to(gRolloutDevInfer.dev) : t;
+}
+
+
 // 部署期可选的"经验对手模型"：rangeEq 的似然改用 Slumbot 日志拟合的
 // （街 × 动作类型 × 手牌百分位）密度表，而不是我们自己的策略。训练路径
 // 默认关闭（训练里对手是自身策略，经验模型只对 Slumbot 有意义）。
@@ -3048,8 +3081,18 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT,
                      critic != nullptr, cardT, actT);
 
-        torch::Tensor logits = actor->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT,
-                                              cardT, actT);
+        torch::Tensor logits;
+        if (rollDevReady(seat)) {
+            std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
+            logits = gRolloutDevInfer.actor[seat]
+                         ->forward(rollToDev(nodeT), rollToDev(seqT), rollToDev(actFeatT),
+                                   rollToDev(actSampleT), rollToDev(actIdT), rollToDev(rangeEqT),
+                                   rollToDev(cardT), rollToDev(actT))
+                         .cpu();
+        } else {
+            logits = actor->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT,
+                                    cardT, actT);
+        }
         const float* pLogits = logits.data_ptr<float>();
         // 动作级集成：额外成员各跑一遍前向。它们看到的是同一个节点、同一批
         // 合法动作，所以概率可以在槽位上直接平均。
@@ -3066,7 +3109,16 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         torch::Tensor values;
         const float* pValues = nullptr;
         if (critic) {
-            values = (*critic)->forward(nodeT, seqT, extraT, cardT, actT).squeeze(-1);
+            if (rollDevReady(seat) && gRolloutDevInfer.critic[seat] != nullptr) {
+                std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
+                values = gRolloutDevInfer.critic[seat]
+                             ->forward(rollToDev(nodeT), rollToDev(seqT), rollToDev(extraT),
+                                       rollToDev(cardT), rollToDev(actT))
+                             .squeeze(-1)
+                             .cpu();
+            } else {
+                values = (*critic)->forward(nodeT, seqT, extraT, cardT, actT).squeeze(-1);
+            }
             pValues = values.data_ptr<float>();
         }
 

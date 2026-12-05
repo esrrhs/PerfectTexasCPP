@@ -586,4 +586,13 @@ std::vector<float> riverRangeAt(const HUState& now, int targetSeat, const RangeO
 void teacherActionValues(const HUState& s, int seat, std::array<float, kNumActions>& q,
                          int samples = 1, int styles = 3);
 
+// 12-06 perf：把 rollout 里 actor/critic 的 forward 放到设备（MPS）上跑。
+// bench-device 实测 MPS 比 CPU 单线程快 15.4×（batch 2048），而 CPU 侧 profile 显示
+// 33% 时间耗在 NNPACK 的卷积核重打包上。MPS 不支持多线程并发调用，所以内部用一把
+// 全局 mutex 串行化 forward；牌局逻辑仍由多个 worker 线程并行。
+// 传 nullptr 关闭（回落到 CPU）。设备副本的权重需由调用方在每次采样前与 CPU 模型一致。
+void setRolloutDeviceInfer(const nn::Actor* a0, const nn::Actor* a1,
+                           const nn::Critic* c0, const nn::Critic* c1,
+                           const torch::Device& dev);
+
 }  // namespace texas
