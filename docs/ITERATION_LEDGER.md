@@ -3651,3 +3651,41 @@ P1/P2 入选规则用哪个口径？（**当前两者选到同一检查点 C/bes
 1. 建 P1 脚本：`--updates 100 --games 54000 --workers 6 --eval-every 50`，跑满后把 `hands/s`、`upd/h`、峰值内存、`metric_log.csv` 行数写回本账本并重算 ETA。
 2. P1 过闸后进 P2（500 updates 的 7 项结构检查：9 槽全覆盖 / 熵未塌 / 加注只出 5 档 / 翻前开牌 2–3BB / ELO 前 K 会变 / 快照可往返 / 脚本对手采样 0）。
 3. P2 过闸后固化 P3 长跑命令（launchd + `caffeinate`，50,000 updates × 54,000 games ≈ 2.7B 手）。
+
+---
+
+## R70 P0 独立复验（12-05 15:47–15:53，0 训练算力）
+
+> 背景：本轮收到的上下文快照停在 `db699bb`（只含两份文档），实际工作区 HEAD 已是
+> `7dea684`（P0 代码落地 + 账本 + GOAL §6）。为不重复已完成的事、不破坏已提交成果，
+> **本轮未改任何 R70 代码**，只做不采信账本自报读数的现场复验，再推进 P1。
+
+### 1. 事实（现场重跑，全部命令与读数可核对）
+
+| 门禁 | 现场读数 | 判定 |
+|---|---|---|
+| `cmake -S . -B build_r70 && cmake --build build_r70 -j` | rc=0，**0 error / 0 warning** | ✅ |
+| `build_r70/perfecttexas_tests` | **49,841 通过 / 0 失败**（rc=0，11 s） | ✅ |
+| `grep -rn kSlotCheckCall src include tests` | **空** | ✅ |
+| `--help` 中 `--preflop-band-*` | 无命中 | ✅ |
+| 旧脚本传 `--preflop-band-max-bb 25` | **显式报错 rc=2**，提示已删除 + 5 档公式（不是静默忽略） | ✅ |
+| 50 手冒烟（新目录 `/tmp/r70_reverify_smoke`，seed 70001） | rc=0、无 NaN；`actor params: 8629814 | critic 7089745 | kNumActions=9`；`hidden=912 conv=96/192/384 ahNet=1 device=cpu games/update=50 workers=6` | ✅ |
+| 冒烟 PPO 回显 | `lr=0.0003 clip=0.2 gamma=0.999 lambda=0.95 trinalDelta1=3 valueClip=1 entropy=0 minibatch=512 epochs=4` | ✅ |
+| 冒烟训练池/联赛 | 规则/随机/胜率/搜索/稳健/… **全 0.00**，历史快照 0.90；`league auto: 全池 round-robin（ELO K=16 scale=400）| 每对 200 手 | K-Best=8 | 抽样=ELO 前 K 均匀` | ✅ |
+| 冒烟健康 | `sbWin 34.0% sd 26.0% jam 11.3% fold 17.5% pgLoss −0.0069 vLoss 0.0157 entropy 1.769 kl 6.0e-03`；`models saved`，`meta.txt=action_space=9` | ✅ |
+| `policy-stats`（400 手，T=1，冒烟权重） | `9 槽动作分布 n=1736 | fold 17.2% | check 4.0% | call 16.2% | 0.5x 11.8% | 0.75x 10.1% | 1x 10.2% | 1.5x 9.4% | 2x 10.4% | all-in 10.6%` | ✅ **check/call 分列** |
+| 旧 19 槽检查点 `train --resume ~/models/r66_shared` | 「检查点没有动作空间版本标记 —— **动作空间不兼容**（19 槽旧检查点已作废）」+「resume 拒绝」 | ✅ |
+| 旧 LSTM 检查点 `eval --resume ckpt_v12` | 「**动作空间不兼容**」+ `cannot load model` | ✅ |
+| 规格抽查（非只看账本） | 单测含翻前 5 档 `{200,250,300,400,500}`、`toHi==to`、all-in 独立、`isCheckCallSlot`/`slotKind3`、历史 pot raise 写第 5 列 `3+2`；`--conv-w1/2/3` 解析覆盖 12 处 `ModelConfig` 构造点 | ✅ |
+
+### 2. 归因
+
+- 复验读数与 `7dea684` 账本自报读数**一致**（49,841 / 8,629,814 / 9 槽 check-call 分列 / 旧检查点拒绝）⇒ 未发现文档与实现漂移，**无需重做 P0**。
+- 旧检查点守卫在 `loadModels`/`loadActors` 统一入口，所以不止 `train --resume`：`eval` 路径现场用 `ckpt_v12` 也证实被拒。
+- **残留（不改变语义，如实登记）**：`tests/test_main.cpp:2938` 一句注释仍写「abstract -> 19 槽」，是 R70 前的过时注释，非代码、不影响编译/断言；本轮**不为一句注释产生新提交**。
+- 工作区 5 个未提交文件（`docs/GOAL.md`、`docs/ITERATION_LEDGER.md` 的 R65/R66 历史段、`include/texas/slumbot.hpp`、`src/main.cpp`、`src/slumbot.cpp` 的 R65/R68 块）**保持原样，不提交、不丢弃**；`launchctl list` 无 `com.perfecttexas.*`，`ps` 无训练残留（复验前）。
+
+### 3. 裁决
+
+- **P0 维持通过**（独立复验，不采信自报）。本轮无新增 R70 代码改动。
+- 进入 **P1**：按执行计划 §2 启动论文规模吞吐标定，命令见下一条账本；ETA 以 `--games 54000` 的实测 update 墙钟为准，**不用 50 手冒烟的 upd/s 外推**。
