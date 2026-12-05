@@ -913,6 +913,21 @@ SlumbotResult playSlumbot(const nn::Actor actors[2], const SlumbotConfig& cfg) {
                     }
                 }
             }
+            // R68：大池叠仓阈值（部署诊断）。翻后面对下注、底池已达阈值、牌力
+            // 百分位低于门槛时把跟注改成弃牌；不动加注与已有弃牌，默认关闭。
+            if (cfg.bigPotFoldMinPot > 0 && cfg.bigPotFoldHs > 0.0f &&
+                st.street > ST_PREFLOP && toCall(st, st.toAct) > 0 &&
+                st.pot() >= cfg.bigPotFoldMinPot && mv.kind == MK_CALL) {
+                int hole[2] = {int(st.hole[st.toAct][0]), int(st.hole[st.toAct][1])};
+                int bd[5] = {0, 0, 0, 0, 0};
+                for (int k = 0; k < int(st.boardN); ++k) bd[k] = int(st.board[k]);
+                if (handStrength(hole, bd, int(st.boardN)) < cfg.bigPotFoldHs) {
+                    mv = Move{};
+                    mv.kind = MK_FOLD;
+                    mv.to = st.contrib[st.toAct];
+                    ++res.bigPotFoldCapped;
+                }
+            }
             // 全下纪律 guard：只保留顶范围跟注（部署剥削，不改变 actor）。
             if ((cfg.allinGuardPrePct > 0.0f || cfg.allinGuardPostCat >= 0) &&
                 mv.kind != MK_FOLD &&

@@ -125,6 +125,12 @@ struct SlumbotConfig {
     // （弱牌 +0.186、价值 −0.125；有强度门槛时可只取弱牌那部分）。
     float turnBluffPct = 0.0f;
     float turnBluffMaxRatio = 0.6f;
+    // R68：大池叠仓阈值。翻后面对下注且底池 >= minPot、牌力百分位 < hs 时改弃。
+    // 12-05 0 算力回放：s2 final 的大池跟注 26 次合计 −96,423 筹码，hs<0.7 一档
+    // 在两段同权重日志上 +0.374/+0.118 BB/手；R43 12k 上仅 +0.016（大池跟注本身
+    // 是净正），故本开关只作 R68 机制读数，不预设为通用杠杆。0 = 关闭。
+    int bigPotFoldMinPot = 0;
+    float bigPotFoldHs = 0.0f;
 };
 
 struct SlumbotResult {
@@ -142,6 +148,7 @@ struct SlumbotResult {
     int riverBluffCapped = 0;    // R41：河牌诈唬尺寸被压小的次数（诊断用）
     int preflopCappedToCall = 0; // R42：翻前 3-bet/4-bet 后加注被改成跟注的次数
     int turnBluffCapped = 0;     // R44：转牌弱牌下注被压小的次数（诊断用）
+    int bigPotFoldCapped = 0;    // R68：大池低牌力跟注被改成弃牌的次数（诊断用）
     int rangeEqDecisions = 0;    // 真实算过 rangeEq 的决策数（诊断用）
     int turnCfrDecisions = 0;    // 转牌子博弈求解器接管的决策数（诊断用）
     int riverCfrDecisions = 0;   // 河牌子博弈求解器接管的决策数（诊断用）

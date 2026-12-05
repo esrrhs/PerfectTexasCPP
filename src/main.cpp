@@ -302,6 +302,8 @@ void usage() {
         "  --turn-bluff-pct P  转牌无注可跟且牌力百分位 < P 时，下注压到 ≤ratio×底池\n"
         "                  （默认 0=关闭；12k 逐手对账：弱牌下注压小的粗算净 +0.06）\n"
         "  --turn-bluff-max-ratio R  上述被压到的目标尺寸（默认 0.6；0=改过牌）\n"
+        "  --bigpot-fold-min-pot N  翻后面对下注且底池 >= N 筹码时启用大池闸门（0=关闭）\n"
+        "  --bigpot-fold-hs P  大池闸门：牌力百分位 < P 的跟注改成弃牌（0=关闭；R68）\n"
         "  --turn-cfr N      转牌 CFR+ 子博弈：同 --river-cfr 口径（对手范围 = 1128\n"
         "                  个组合），叶子 = 发河牌后 check-down 摊牌（河牌全枚举\n"
         "                  精确；≥1 人全下时整个叶子精确，双方有筹码时忽略河牌\n"
@@ -969,8 +971,12 @@ int cmdTrain(int argc, char** argv) {
     texas::nn::Actor bigPotActor[2];
     const std::string bigPotDir = argStr(argc, argv, "--big-pot-opponent", "");
     if (!bigPotDir.empty()) {
+        // 克隆对手是 R36 的旧 LSTM 检查点；A 侧 --ah-net 不得外溢到它，
+        // 否则形状不匹配、装不上（R65 冒烟前修掉）。
+        texas::nn::ModelConfig mcOpp = mc;
+        mcOpp.ahNet = false;
         for (int s = 0; s < 2; ++s) {
-            bigPotActor[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
+            bigPotActor[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mcOpp));
         }
         if (!loadActors(bigPotActor, bigPotDir)) {
             std::printf("cannot load big-pot opponent from %s\n", bigPotDir.c_str());
@@ -2535,6 +2541,18 @@ int cmdPolicyStats(int argc, char** argv) {
     };
     Cnt sbOpen, bbVsOpen, sbVs3bet, bbVs4bet, bbFlopLead, bbFlopVsBet, sbFlopVsBet;
     Cnt sbRiverLead, bbRiverLead, sbRiverVsBet, bbRiverVsBet;
+    // R65 闸门①：翻前加注额分档（BB）。按「开牌 / 已有人加注后的再加注」× 「尺寸带 / 全下」
+    // 分开统计——封顶只作用于再加注，全下槽独立，必须能分别看见。
+    int preRaiseN[2][5] = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}};
+    int preAllInN[2][5] = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}};
+    auto preRaiseBucket = [](int to) {
+        const double bb = double(to) / double(texas::kBigBlind);
+        if (bb <= 3.0) return 0;
+        if (bb <= 10.0) return 1;
+        if (bb <= 30.0) return 2;
+        if (bb <= 100.0) return 3;
+        return 4;
+    };
     // R70：9 槽动作直方图。check 与 call 是**两个不同的槽**，必须分列，
     // 否则看不出"R70 把合并槽拆开了"到底有没有生效。
     long long slotCnt[texas::kNumActions] = {0};
@@ -2550,6 +2568,11 @@ int cmdPolicyStats(int argc, char** argv) {
             {
                 const int sl = texas::slotOfMove(s, mv);
                 if (sl >= 0 && sl < texas::kNumActions) ++slotCnt[sl];
+            }
+            if (s.street == texas::ST_PREFLOP && mv.kind == texas::MK_RAISE) {
+                ++preRaiseN[s.numRaises >= 1 ? 1 : 0][preRaiseBucket(mv.to)];
+            } else if (s.street == texas::ST_PREFLOP && mv.kind == texas::MK_ALLIN) {
+                ++preAllInN[s.numRaises >= 1 ? 1 : 0][preRaiseBucket(mv.to)];
             }
             if (s.street == texas::ST_PREFLOP) {
                 if (seat == 0 && s.numRaises == 0) {
@@ -2599,6 +2622,20 @@ int cmdPolicyStats(int argc, char** argv) {
     show("SB 河牌面对注", sbRiverVsBet);
     show("BB 河牌面对注", bbRiverVsBet);
     {
+        const char* names[4] = {"开牌尺寸带", "开牌全下", "再加注尺寸带", "再加注全下"};
+        for (int r = 0; r < 2; ++r) {
+            for (int a = 0; a < 2; ++a) {
+                const int(&arr)[5] = a == 0 ? preRaiseN[r] : preAllInN[r];
+                int tot = 0;
+                for (int v : arr) tot += v;
+                std::printf(
+                    "  %-14s n=%5d | <=3BB %5.1f%% | 3-10BB %5.1f%% | 10-30BB %5.1f%% | "
+                    "30-100BB %5.1f%% | >100BB %5.1f%%\n",
+                    names[r * 2 + a], tot, pct(arr[0], tot), pct(arr[1], tot), pct(arr[2], tot),
+                    pct(arr[3], tot), pct(arr[4], tot));
+            }
+    }
+    {
         long long tot = 0;
         for (int i = 0; i < texas::kNumActions; ++i) tot += slotCnt[i];
         std::printf(
@@ -2614,6 +2651,7 @@ int cmdPolicyStats(int argc, char** argv) {
             pct(int(slotCnt[texas::slotOfSize(3)]), int(tot)),
             pct(int(slotCnt[texas::slotOfSize(4)]), int(tot)),
             pct(int(slotCnt[texas::kSlotAllIn]), int(tot)));
+        }
     }
     return 0;
 }
@@ -5423,6 +5461,8 @@ int cmdSlumbot(int argc, char** argv) {
     cfg.turnBluffPct = static_cast<float>(argDouble(argc, argv, "--turn-bluff-pct", 0.0));
     cfg.turnBluffMaxRatio =
         static_cast<float>(argDouble(argc, argv, "--turn-bluff-max-ratio", 0.6));
+    cfg.bigPotFoldMinPot = argInt(argc, argv, "--bigpot-fold-min-pot", 0);
+    cfg.bigPotFoldHs = static_cast<float>(argDouble(argc, argv, "--bigpot-fold-hs", 0.0));
     cfg.rangeEqSamples = argInt(argc, argv, "--range-eq", 0);
     cfg.rangeEqIters = argInt(argc, argv, "--range-eq-iters", 48);
     cfg.rangeModel =
@@ -5477,7 +5517,7 @@ int cmdSlumbot(int argc, char** argv) {
         "\nslumbot 结果: %d/%d 手完成（中止 %d，错误 %d，河牌大注 %d，全下 guard %d，"
         "翻前限攻 %d，翻牌限攻 %d，BB 3-bet 限攻 %d，SB 开牌压尺寸 %d，"
         "翻前弃 3bet/4bet %d，翻牌改过牌 %d，BB 加宽 3-bet %d，河牌诈唬压尺寸 %d，"
-        "翻前 4-bet 改跟 %d，转牌弱下注压尺寸 %d，"
+        "翻前 4-bet 改跟 %d，转牌弱下注压尺寸 %d，大池弃跟 %d，"
         "rangeEq 决策 %d，转牌求解 %d，河牌求解 %d）\n"
                 "  净收益 %+lld 筹码 | %+0.1f ± %.1f 筹码/手 | %+0.1f ± %.1f bb/100 | "
                 "胜 %d 负 %d 平 %d | %.1f 手/s\n",
@@ -5485,6 +5525,7 @@ int cmdSlumbot(int argc, char** argv) {
                 r.allinGuardFolds, r.preflopAggroCapped, r.flopAggroCapped, r.bb3betCapped,
                 r.sbOpenCapped, r.preflopVs3betFolds, r.flopCheckCapped, r.bb3betWidened,
                 r.riverBluffCapped, int(r.preflopCappedToCall), r.turnBluffCapped,
+                r.bigPotFoldCapped,
                 r.rangeEqDecisions, r.turnCfrDecisions, r.riverCfrDecisions, r.winnings, per,
                 r.chipsStderr, per / double(texas::kBigBlind) * 100.0, seBb100, r.wins, r.losses,
                 r.pushes, double(r.hands) / std::max(secs, 1e-6));
