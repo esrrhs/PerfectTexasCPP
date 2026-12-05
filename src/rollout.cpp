@@ -2594,7 +2594,8 @@ Move blufferAgentMove(const HUState& s, Rng& rng) {
 }
 
 void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const RolloutConfig& cfg,
-                    std::array<std::vector<Transition>, 2>& out, RolloutStats& stats) {
+                    std::array<std::vector<Transition>, 2>& out, RolloutStats& stats,
+                    bool appendOut) {
     torch::NoGradGuard noGrad;  // 采样只做前向，不需要建图
     Rng rng(cfg.seed);
     const int N = std::max(1, cfg.games);
@@ -2622,8 +2623,10 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         applyMove(g.st, mv, rng);
     };
 
-    out[0].clear();
-    out[1].clear();
+    if (!appendOut) {
+        out[0].clear();
+        out[1].clear();
+    }
 
     // ---------------------------------------------------------------- 联赛
     //

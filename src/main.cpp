@@ -1330,23 +1330,34 @@ int cmdTrain(int argc, char** argv) {
         if (workers == 1) {
             texas::collectRollout(models, pool.empty() ? nullptr : &pool, rcfg, tr, stats);
         } else {
-            // 按局切给多个线程。每线程独立 seed，所以数据分布一致、样本不重复。
-            int base = rcfg.games / workers;
-            int rem = rcfg.games % workers;
+            // 12-06 动态领取（work stealing）：原先按 workers 静态均分，牌局长度差异
+            // 很大，收尾阶段只剩 1–2 个线程还在跑（4,000 手 24 s、54,000 手 16 min，
+            // 规模 ×13.5 但耗时 ×40 的主因）。改成切成小块、谁跑完谁领下一块。
+            const int chunksPerWorker = 4;
+            const int chunkSize = std::max(1, rcfg.games / (workers * chunksPerWorker));
+            const int nChunks = (rcfg.games + chunkSize - 1) / chunkSize;
+            std::atomic<int> nextChunk{0};
             std::vector<std::thread> threads;
             threads.reserve(static_cast<size_t>(workers));
             for (int w = 0; w < workers; ++w) {
-                WorkerBatch& wb = workerBatches[static_cast<size_t>(w)];
-                wb.games = base + (rem > 0 ? 1 : 0);
-                if (rem > 0) --rem;
-                wb.seed = rcfg.seed + static_cast<uint64_t>(w) * 1000003ULL;
                 threads.emplace_back([&, w]() {
                     WorkerBatch& self = workerBatches[static_cast<size_t>(w)];
-                    texas::RolloutConfig wc = rcfg;
-                    wc.games = self.games;
-                    wc.seed = self.seed;
-                    texas::collectRollout(models, pool.empty() ? nullptr : &pool, wc, self.tr,
-                                          self.stats);
+                    self.games = 0;
+                    self.seed = rcfg.seed;
+                    while (true) {
+                        const int c = nextChunk.fetch_add(1, std::memory_order_relaxed);
+                        if (c >= nChunks) break;
+                        const int g = std::min(chunkSize, rcfg.games - c * chunkSize);
+                        if (g <= 0) break;
+                        texas::RolloutConfig wc = rcfg;
+                        wc.games = g;
+                        // 每块独立 seed：同一块内发牌确定，跨块/跨 worker 不重复。
+                        wc.seed = rcfg.seed + static_cast<uint64_t>(c) * 1000003ULL;
+                        // appendOut=true：本块样本直接追加进线程本地批次，stats 原地累加。
+                        texas::collectRollout(models, pool.empty() ? nullptr : &pool, wc, self.tr,
+                                              self.stats, /*appendOut=*/true);
+                        self.games += g;
+                    }
                 });
             }
             for (std::thread& th : threads) th.join();

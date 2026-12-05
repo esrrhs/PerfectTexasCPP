@@ -445,8 +445,12 @@ struct RolloutStats {
     int vsExtra = 0;      // 联赛里的额外冻结对手（mixedFrozen 模式）
 };
 
+// appendOut=true 时**不清空** out，把本批样本追加进去，stats 也原地累加
+// （stats 内部全是 ++/+=）。这样 work-stealing 的多个 chunk 可以共享一个
+// 线程本地批次，不需要逐字段手工合并 20+ 个统计量。
 void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const RolloutConfig& cfg,
-                    std::array<std::vector<Transition>, 2>& out, RolloutStats& stats);
+                    std::array<std::vector<Transition>, 2>& out, RolloutStats& stats,
+                    bool appendOut = false);
 
 // 从 logits 里按合法动作采样，返回 (slot, log 概率)。
 std::pair<int, float> sampleAction(const float* logits, const std::vector<ActionOption>& acts,
