@@ -713,32 +713,35 @@ void testPaperStrict() {
     CHECK(extraZero);
 }
 
-// R70 论文式 (3)：surrogate = clip(r, clip(r, 1−ε, 1+ε), δ1) · Â，对**全部样本**嵌套截断。
-// 与标准 PPO 的 min 相比：正优势的大 ratio 也放宽到 δ1（标准 PPO 会截在 1+ε），负优势同样放宽。
+// AlphaHoldem Trinal-Clip：正优势走标准 PPO 的 min（ratio 上界 1+ε）；
+// 只有负优势把上界放宽到 δ1（让坏动作保留有界负梯度，而不是被 min 截成零梯度）。
+// 12-06 教训：对**全部样本**放宽到 δ1 会让第一个 update 的 kl 爆到 1.6e+01、
+// 第 2 个 update 起策略坍缩成「永远全下」，已回滚。
 void testTrinalClipFormula() {
-    section("Trinal-Clip 式 (3) 嵌套截断");
+    section("Trinal-Clip 负优势放宽");
     const float eps = 0.2f;
     const float d1 = 3.0f;
-    auto formula = [&](float r) -> float {
+    auto surrogate = [&](float r, float adv) -> float {
         auto ratio = torch::tensor({r});
-        auto inner = torch::clamp(ratio, 1.0f - eps, 1.0f + eps);
-        auto hi = torch::full_like(ratio, d1);
-        return torch::clamp(ratio, inner, hi).item<float>();
+        auto a = torch::tensor({adv});
+        auto s1 = ratio * a;
+        auto s2 = torch::clamp(ratio, 1.0f - eps, 1.0f + eps) * a;
+        auto s = torch::min(s1, s2);
+        auto dual = torch::clamp(ratio, 1.0f - eps, d1) * a;
+        s = torch::where(a < 0, torch::max(s, dual), s);
+        return s.item<float>();
     };
-    // r 落在 [1−ε, 1+ε] 内：原样保留
-    CHECK(std::abs(formula(1.0f) - 1.0f) < 1e-6f);
-    CHECK(std::abs(formula(1.15f) - 1.15f) < 1e-6f);
-    // r < 1−ε：下界 1−ε
-    CHECK(std::abs(formula(0.5f) - 0.8f) < 1e-6f);
-    CHECK(std::abs(formula(0.1f) - 0.8f) < 1e-6f);
-    // r > 1+ε：外层放宽到 δ1 —— 这正是式 (3) 与标准 PPO min 的差异所在
-    CHECK(std::abs(formula(1.5f) - 1.5f) < 1e-6f);
-    CHECK(std::abs(formula(2.5f) - 2.5f) < 1e-6f);
-    CHECK(std::abs(formula(5.0f) - d1) < 1e-6f);
-    CHECK(std::abs(formula(100.0f) - d1) < 1e-6f);
-    // 截断只作用于比值，符号由 Â 决定：同一 ratio 下正/负优势得到对称的有界梯度
-    CHECK(std::abs(formula(5.0f) * 1.0f - 3.0f) < 1e-6f);
-    CHECK(std::abs(formula(5.0f) * -1.0f + 3.0f) < 1e-6f);
+    // 正优势：标准 PPO —— r=5 / 2.5 都被截在 1+ε=1.2（不放宽到 δ1）
+    CHECK(std::abs(surrogate(5.0f, 1.0f) - 1.2f) < 1e-5f);
+    CHECK(std::abs(surrogate(2.5f, 1.0f) - 1.2f) < 1e-5f);
+    CHECK(std::abs(surrogate(1.15f, 1.0f) - 1.15f) < 1e-5f);
+    CHECK(std::abs(surrogate(0.5f, 1.0f) - 0.5f) < 1e-5f);
+    // 负优势：r=5 放宽到 δ1=3（标准 PPO 只会给 −1.2）
+    CHECK(std::abs(surrogate(5.0f, -1.0f) + 3.0f) < 1e-5f);
+    // 负优势但 ratio 未触及 δ1：原样
+    CHECK(std::abs(surrogate(2.5f, -1.0f) + 2.5f) < 1e-5f);
+    // 负优势且 r < 1−ε：下界 1−ε
+    CHECK(std::abs(surrogate(0.5f, -1.0f) + 0.8f) < 1e-5f);
 }
 
 // 脚本教师：分支续演的价值必须确定、有限、看牌。

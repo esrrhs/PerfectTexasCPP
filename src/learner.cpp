@@ -318,15 +318,18 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor surr2 = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip) * advMb;
             torch::Tensor surr = torch::min(surr1, surr2);
             if (config.trinalDelta1 > 0.0f) {
-                // R70 论文式 (3) 逐字对齐（AlphaHoldem, AAAI-22, δ1=3）：
-                //   surrogate = clip(r, clip(r, 1−ε, 1+ε), δ1) · Â
-                // 对**全部样本**（不分正负优势）做三重截断：下界 1−ε、内层上界 1+ε、
-                // 外层上界放宽到 δ1。取代标准 PPO 的 min —— 大 ratio 的正/负优势都只
-                // 保留有界梯度，而不是被 min 截成零梯度（欠更新）。
-                torch::Tensor inner =
-                    torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip);
-                torch::Tensor outerHi = torch::full_like(ratio, config.trinalDelta1);
-                surr = torch::clamp(ratio, inner, outerHi) * advMb;
+                // AlphaHoldem AAAI-22 Trinal-Clip（δ1=3）：只对**负优势**样本把比值上界
+                // 从 1+ε 放宽到 δ1，保留有界负梯度；正优势仍用标准 PPO 的 min（上界 1+ε）。
+                //
+                // 12-06 实测教训：若按式 (3) 字面对**全部样本**放宽到 δ1
+                // （surrogate = clamp(r, clamp(r,1−ε,1+ε), δ1)·Â），第一个 update 的
+                // kl 就从 2e-03 爆到 1.6e+01，第 2 个 update 起策略坍缩成「永远全下」
+                // （sd%→100%、jam%→50%、fold%→0、entropy→0、pgLoss→0，完全冻结）
+                // ⇒ 已回滚到「仅负优势分支放宽」的实现，并由 testTrinalClipFormula 锁定。
+                torch::Tensor neg = advMb < 0;
+                torch::Tensor dual =
+                    torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
+                surr = torch::where(neg, torch::max(surr, dual), surr);
             }
             torch::Tensor pgLoss = -surr.mean();
             torch::Tensor entropy =
@@ -635,15 +638,18 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             torch::Tensor surr2 = torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip) * advMb;
             torch::Tensor surr = torch::min(surr1, surr2);
             if (config.trinalDelta1 > 0.0f) {
-                // R70 论文式 (3) 逐字对齐（AlphaHoldem, AAAI-22, δ1=3）：
-                //   surrogate = clip(r, clip(r, 1−ε, 1+ε), δ1) · Â
-                // 对**全部样本**（不分正负优势）做三重截断：下界 1−ε、内层上界 1+ε、
-                // 外层上界放宽到 δ1。取代标准 PPO 的 min —— 大 ratio 的正/负优势都只
-                // 保留有界梯度，而不是被 min 截成零梯度（欠更新）。
-                torch::Tensor inner =
-                    torch::clamp(ratio, 1.0f - config.clip, 1.0f + config.clip);
-                torch::Tensor outerHi = torch::full_like(ratio, config.trinalDelta1);
-                surr = torch::clamp(ratio, inner, outerHi) * advMb;
+                // AlphaHoldem AAAI-22 Trinal-Clip（δ1=3）：只对**负优势**样本把比值上界
+                // 从 1+ε 放宽到 δ1，保留有界负梯度；正优势仍用标准 PPO 的 min（上界 1+ε）。
+                //
+                // 12-06 实测教训：若按式 (3) 字面对**全部样本**放宽到 δ1
+                // （surrogate = clamp(r, clamp(r,1−ε,1+ε), δ1)·Â），第一个 update 的
+                // kl 就从 2e-03 爆到 1.6e+01，第 2 个 update 起策略坍缩成「永远全下」
+                // （sd%→100%、jam%→50%、fold%→0、entropy→0、pgLoss→0，完全冻结）
+                // ⇒ 已回滚到「仅负优势分支放宽」的实现，并由 testTrinalClipFormula 锁定。
+                torch::Tensor neg = advMb < 0;
+                torch::Tensor dual =
+                    torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
+                surr = torch::where(neg, torch::max(surr, dual), surr);
             }
             torch::Tensor pgLoss = -surr.mean();
             torch::Tensor entropy = -(probs * torch::nan_to_num(logProbs, 0.0)).sum(1).mean();
