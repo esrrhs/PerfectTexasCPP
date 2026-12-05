@@ -200,11 +200,15 @@ Every update prints loss / entropy / KL / return. `policy-stats` reports the sel
 distribution (preflop open, BB response, flop betting frequency) to detect policy collapse
 into a single action.
 
+No pretrained weights are bundled: every checkpoint in this repository is produced by the code in
+this repository, so code and weights always stay on the same version. Train from scratch with the
+command above.
+
 ### External Evaluation
 
 ```bash
 # One serial session only — concurrency throttles the API to ~12 s/hand
-./build/perfecttexas slumbot --resume ~/models/stn2 \
+./build/perfecttexas slumbot --resume ckpt \
   --hands 1500 --temp 0.5 --delay-ms 150 --seed 96001 --log /tmp/ext_s1.csv \
   --preflop-fold-vs-3bet-pct 0.70 --river-bluff-pct 0.50 --river-bluff-max-ratio 0
 
@@ -220,32 +224,13 @@ python3 tools/ext_report.py /tmp/ext_s1.csv /tmp/ext_s2.csv ...
 ### Internal Diagnostics
 
 ```bash
-./build/perfecttexas eval  --resume ~/models/stn2 --vs solid --hands 4000 --seed 90001 --temp 0.5
-./build/perfecttexas match --a ~/models/stn2 --b ~/models/stn3 --hands 4000 --seed 90001
+./build/perfecttexas eval  --resume ckpt --vs solid --hands 4000 --seed 90001 --temp 0.5
+./build/perfecttexas match --a ckpt --b ckpt_other --hands 4000 --seed 90001
 ./build/perfecttexas bench-device --iters 12 --batch 512 --batch 1024 --batch 2048
 ```
 
 `--device` affects **PPO updates only**: rollout and evaluation always run on CPU. Small batches
 are often slower on MPS than on CPU — measure with `bench-device` before switching devices.
-
----
-
-## Pretrained Weights (Legacy Archive)
-
-One historical checkpoint is committed directly to the repository under `checkpoints/` —
-weights are tracked by git itself (no LFS, no Release), matching the `checkpoints/` layout
-used by the sibling projects.
-
-| Path | Contents |
-|---|---|
-| `checkpoints/stn2/` | `actor0.pt`, `actor1.pt`, `actor_opt.pt`, `critic0.pt`, `critic1.pt`, `critic_opt.pt`, `README.md` (SHA-256 sums, legacy CLI invocation, compatibility notes) |
-
-**Compatibility:** this is a legacy LSTM checkpoint with auxiliary heads and the old action
-space. It has no `meta.txt`, its tensor shapes differ from the current 9-slot `--ah-net`
-network, and `checkActionSpaceMeta()` refuses to load it. Do not add a `meta.txt` to force
-loading — the shapes still will not match. Use the corresponding pre-R70 source revision to run
-these weights; they are archived for reproducibility only, not for the current training or
-evaluation binary.
 
 ---
 

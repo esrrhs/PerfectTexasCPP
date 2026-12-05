@@ -12,6 +12,7 @@ out/
 build_rl*/
 ckpt/
 ckpt_*/
-# 训练产物忽略；checkpoints/ 是随仓库分发的历史权重资产，不做忽略
+# 仓库只保留代码；权重与训练产物不入库，检查点一律由本仓库代码训练产出
+*.pt
 .workbuddy/
 .trae/

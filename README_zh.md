@@ -175,11 +175,14 @@ ctest --test-dir build --output-on-failure
 每轮更新打印损失 / 熵 / KL / 回报；`policy-stats` 给出自对局动作分布（翻前开牌、
 大盲应对、翻牌下注频率），用于检查策略是否塌缩成单一动作。
 
+本仓库不附带预训练权重：仓库里的每一份检查点都由本仓库的代码训练产出，代码与权重始终
+同属一个版本。请用上面的命令从零训练。
+
 ### 外部评测
 
 ```bash
 # 单会话串行，禁止并发（会被限流到 ~12 秒/手）
-./build/perfecttexas slumbot --resume ~/models/stn2 \
+./build/perfecttexas slumbot --resume ckpt \
   --hands 1500 --temp 0.5 --delay-ms 150 --seed 96001 --log /tmp/ext_s1.csv \
   --preflop-fold-vs-3bet-pct 0.70 --river-bluff-pct 0.50 --river-bluff-max-ratio 0
 
@@ -195,29 +198,13 @@ python3 tools/ext_report.py /tmp/ext_s1.csv /tmp/ext_s2.csv ...
 ### 内部诊断
 
 ```bash
-./build/perfecttexas eval  --resume ~/models/stn2 --vs solid --hands 4000 --seed 90001 --temp 0.5
-./build/perfecttexas match --a ~/models/stn2 --b ~/models/stn3 --hands 4000 --seed 90001
+./build/perfecttexas eval  --resume ckpt --vs solid --hands 4000 --seed 90001 --temp 0.5
+./build/perfecttexas match --a ckpt --b ckpt_other --hands 4000 --seed 90001
 ./build/perfecttexas bench-device --iters 12 --batch 512 --batch 1024 --batch 2048
 ```
 
 `--device` 只影响 PPO 更新：**自对局采样（rollout）与评估恒在 CPU**。小批量在 MPS 上常比 CPU 更慢，
 切换设备前先用 `bench-device` 实测。
-
----
-
-## 预训练权重（历史存档）
-
-历史检查点直接提交在仓库的 `checkpoints/` 目录下——权重由 git 直接跟踪（不使用 LFS，
-也不放到 Release 发布页），与兄弟项目的 `checkpoints/` 布局一致。
-
-| 路径 | 内容 |
-|---|---|
-| `checkpoints/stn2/` | `actor0.pt`、`actor1.pt`、`actor_opt.pt`、`critic0.pt`、`critic1.pt`、`critic_opt.pt`、`README.md`（SHA-256 校验和、旧版命令行、兼容性说明） |
-
-**兼容性说明**：这是旧 LSTM 架构检查点，带全部辅助头、使用旧动作空间，没有 `meta.txt`，
-张量形状与当前 9 槽 `--ah-net` 网络不一致，`checkActionSpaceMeta()` 会直接拒绝加载。
-不要补写 `meta.txt` 强行加载——形状仍然对不上。要运行这套权重需切回对应的 R70 之前源码版本；
-此处仅作可复现性存档，不适用于当前训练 / 评测程序。
 
 ---
 
