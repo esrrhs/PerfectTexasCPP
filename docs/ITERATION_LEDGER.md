@@ -5438,3 +5438,30 @@ batch≥256 才进入高吞吐区，**2048 最大**。⇒ 更新段应走 MPS + 
 
 > 教训（与 §7 的 Trinal-Clip 事件并列）：**任何性能结论必须用真实规模验证**。
 > 4,000 手上的「160+ hands/s」不能外推到 54,000 手，两者差 40 倍。
+
+### 9. 12-06 08:48 minibatch 4096 触发 MPS OOM（3 个 update 后崩溃）
+
+- **配置**：work stealing（32 块动态领取）+ `--minibatch 4096`（bench 实测最优 7,442 samples/s）。
+- **结果**：update 1–3 数据**健康**，第 4 个 update 在 `Learner::updateActorOnly → forwardAll → linear` 崩溃：
+
+  ```
+  MPS backend out of memory (MPS allocated: 7.15 GB, other allocations: 35.14 GB,
+  max allowed: 42.43 GB). Tried to allocate 207.16 MB on private pool.
+  ```
+
+- **健康证据**（说明 Trinal-Clip 回滚生效、训练在正常学习）：
+
+  | update | pgLoss | vLoss | entropy | kl | sd% | fold% |
+  |---|---|---|---|---|---|---|
+  | 1 | −0.0038 | 0.0198 | 1.750 | 3.6e-03 | 28.4 | 17.4 |
+  | 2 | −0.0097 | 0.0238 | 1.694 | 7.8e-03 | 39.2 | 14.0 |
+  | 3 | −0.0087 | 0.0258 | 1.644 | 1.1e-02 | 51.6 | 11.0 |
+
+  kl 全程 1e-03~1e-02（对比字面实现的 1.6e+01），entropy 缓降、sd% 上升、fold% 下降 ⇒ 无坍缩。
+
+- **根因**：bench 只测 actor 单模型，训练时 actor + critic + optimizer + rollout 内存共存，
+  minibatch 4096 的激活把 MPS 顶到上限。
+- **裁决**：回退 `--minibatch 2048`（bench 6,815 samples/s，仅比 4096 慢 9%，但内存安全）；
+  work stealing 保留。从零重启（丢 3 个 update）。
+- **教训**：**bench 的「最优 batch」不能直接用于训练**，必须给 critic/optimizer 留余量；
+  MPS 内存上限 42.43 GB 是硬墙，超了就 terminate，不会优雅降级。
