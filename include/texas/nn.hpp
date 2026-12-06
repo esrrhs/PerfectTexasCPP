@@ -51,6 +51,12 @@ class ActorImpl : public torch::nn::Module {
 public:
     explicit ActorImpl(const ModelConfig& cfg = ModelConfig{});
 
+    // R70 论文严格模式快速前向：直接吃 (cardT [B,312], actT [B,864])，FC 每状态只跑一次
+    // 输出 [B, kNumActions] 9 维 logits，再用 legalMask [B, kNumActions] 屏蔽非法动作。
+    // 完全不读 handcrafted node / actFeat / rangeEq；支持 FP16 推理（屏蔽前转 FP32）。
+    torch::Tensor forwardAh(const torch::Tensor& cardT, const torch::Tensor& actT,
+                            const torch::Tensor& legalMask = torch::Tensor()) const;
+
     // node: [B, kNodeInput]  seq: [B, kHistSteps, kHistDim]
     // actFeat: [L, kActionInput]  actSample: [L]  actId: [L]
     // rangeEq: [B] 动作条件化的"我方 vs 对手范围"胜率（rollout 组合级计算）。
@@ -119,6 +125,9 @@ TORCH_MODULE(Actor);
 class CriticImpl : public torch::nn::Module {
 public:
     explicit CriticImpl(const ModelConfig& cfg = ModelConfig{});
+
+    // R70 论文严格模式快速前向：只读双 ConvNet 输出（无 108 维死权重 extra）。
+    torch::Tensor forwardAh(const torch::Tensor& cardT, const torch::Tensor& actT) const;
 
     // node: [B, kNodeInput]  seq: [B, kHistSteps, kHistDim]  extra: [B, kExtraInput]
     // cardT/actT 仅 cfg.ahNet 时使用（同 Actor）。

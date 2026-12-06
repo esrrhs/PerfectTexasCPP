@@ -66,12 +66,17 @@ void putCardT(float* plane, Card c) {
     }
 }
 
-void encodeAhTensors(const HUState& s, Obs& o) {
-    o.cardT.fill(0.0f);
-    o.actT.fill(0.0f);
+}  // namespace
+
+void encodeAhTensors(const HUState& s, float* cardOut, float* actOut, float* legalMaskOut) {
+    std::memset(cardOut, 0, sizeof(float) * kCardTensor);
+    std::memset(actOut, 0, sizeof(float) * kActTensor);
+    if (legalMaskOut != nullptr) {
+        std::memset(legalMaskOut, 0, sizeof(float) * kActOptions);
+    }
     const int me = s.toAct;
 
-    auto planeOf = [&](int ch) { return o.cardT.data() + ch * 52; };
+    auto planeOf = [&](int ch) { return cardOut + ch * 52; };
     for (int i = 0; i < 2; ++i) putCardT(planeOf(0), static_cast<Card>(s.hole[me][i]));
     // 翻/转/河通道随历史累积（翻牌三张永远在 ch1，转牌在 ch2，河牌在 ch3），
     // ch4 汇总全部公共牌。
@@ -96,6 +101,7 @@ void encodeAhTensors(const HUState& s, Obs& o) {
         int option = 0;
         int seat = 0;
         int street = 0;
+        uint16_t legalMask = 0;
     };
     ActCell cells[kMaxHist];
     int nCells = 0;
@@ -107,6 +113,7 @@ void encodeAhTensors(const HUState& s, Obs& o) {
                                            e.kind == MK_ALLIN, int(e.needBefore));
         cells[nCells].seat = e.seat;
         cells[nCells].street = e.street;
+        cells[nCells].legalMask = e.legalMask;
         ++nCells;
         prevPot = int(e.potAfter);
     }
@@ -118,10 +125,19 @@ void encodeAhTensors(const HUState& s, Obs& o) {
         const int from = lo + std::max(0, (hi - lo) - kActChPerStreet);
         int slot = 0;
         for (int i = from; i < hi; ++i, ++slot) {
-            float* base = o.actT.data() + (st * kActChPerStreet + slot) * 36;
+            float* base = actOut + (st * kActChPerStreet + slot) * 36;
             base[cells[i].seat * 9 + cells[i].option] = 1.0f;  // p1/p2 行
             base[2 * 9 + cells[i].option] = 1.0f;              // 两家动作之和
-            base[3 * 9 + cells[i].option] = 1.0f;              // 当时合法
+            // 论文 Figure 3：第 4 行为该历史决策点的完整合法动作掩码。
+            if (cells[i].legalMask != 0) {
+                for (int col = 0; col < kActOptions; ++col) {
+                    if (cells[i].legalMask & static_cast<uint16_t>(1u << col)) {
+                        base[3 * 9 + col] = 1.0f;
+                    }
+                }
+            } else {
+                base[3 * 9 + cells[i].option] = 1.0f;
+            }
         }
         // 本街已用到的通道数（后面写当前合法掩码要找末槽）。
         if (st == s.street) {
@@ -129,19 +145,27 @@ void encodeAhTensors(const HUState& s, Obs& o) {
             const int nLm = legalMoves(s, lms);
             const int usedSlots = std::min(hi - from, kActChPerStreet);
             const int legalSlot = std::min(usedSlots, kActChPerStreet - 1);
-            float* legalRow =
-                o.actT.data() + (st * kActChPerStreet + legalSlot) * 36 + 3 * 9;
+            float* legalRow = actOut + (st * kActChPerStreet + legalSlot) * 36 + 3 * 9;
             for (int i = 0; i < nLm; ++i) {
                 const LegalMove& lm = lms[i];
                 // R70：合法掩码**直接用槽位号**。槽位号与动作张量列号是同一套
                 // 编号（fold=0/check=1/call=2/sizes=3..7/allin=8），所以这里
                 // 不再二次映射——否则「策略头的槽」与「张量的列」会各说各话。
                 const int opt = lm.slot;
-                if (opt >= 0 && opt < kActOptions) legalRow[opt] = 1.0f;
+                if (opt >= 0 && opt < kActOptions) {
+                    legalRow[opt] = 1.0f;
+                    if (legalMaskOut != nullptr) legalMaskOut[opt] = 1.0f;
+                }
             }
         }
         lo = hi;
     }
+}
+
+namespace {
+
+void encodeAhTensors(const HUState& s, Obs& o) {
+    encodeAhTensors(s, o.cardT.data(), o.actT.data(), nullptr);
 }
 
 }  // namespace

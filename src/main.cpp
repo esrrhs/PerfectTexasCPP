@@ -373,6 +373,24 @@ int readMetaUpdate(const std::string& dir) {
     return u;
 }
 
+// 读 meta 里的主策略 ELO（没有该行时返回 defaultElo）。
+double readMetaElo(const std::string& dir, double defaultElo = 1500.0) {
+    std::FILE* f = std::fopen((dir + "/" + kActionSpaceMetaFile).c_str(), "r");
+    if (!f) return defaultElo;
+    char line[128];
+    double elo = defaultElo;
+    while (std::fgets(line, sizeof line, f)) {
+        const char* p = std::strstr(line, "elo=");
+        if (p != nullptr) {
+            const double v = std::atof(p + 4);
+            if (v > 0.0) elo = v;
+            break;
+        }
+    }
+    std::fclose(f);
+    return elo;
+}
+
 // false = 该目录的检查点不是当前动作空间的（旧 19 槽检查点已作废）。
 bool checkActionSpaceMeta(const std::string& dir) {
     const std::string path = dir + "/" + kActionSpaceMetaFile;
@@ -430,7 +448,7 @@ void savePool(const texas::HistoricalPool& pool, const std::string& dir) {
 
 // 按 update 升序逐个 push，push 会自动重建 recent/archive 的几何分层。
 void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap, int archiveCap,
-              const texas::nn::ModelConfig& mc) {
+              const texas::nn::ModelConfig& mc, bool sharedActor = false) {
     const std::string pdir = dir + "/pool";
     std::FILE* csv = std::fopen((pdir + "/pool.csv").c_str(), "r");
     if (csv == nullptr) return;
@@ -448,11 +466,18 @@ void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap
     for (const auto& [u, e] : rows) {
         auto snap = std::make_shared<texas::Snapshot>();
         bool ok = true;
-        for (int k = 0; k < 2 && ok; ++k) {
-            snap->actor[k] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
-            ok = snap->actor[k]->loadFrom(pdir + "/snap_" + std::to_string(u) + "_" +
-                                          std::to_string(k) + ".pt");
-            snap->actor[k]->eval();
+        if (sharedActor) {
+            snap->actor[0] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
+            ok = snap->actor[0]->loadFrom(pdir + "/snap_" + std::to_string(u) + "_0.pt");
+            snap->actor[0]->eval();
+            snap->actor[1] = snap->actor[0];
+        } else {
+            for (int k = 0; k < 2 && ok; ++k) {
+                snap->actor[k] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
+                ok = snap->actor[k]->loadFrom(pdir + "/snap_" + std::to_string(u) + "_" +
+                                              std::to_string(k) + ".pt");
+                snap->actor[k]->eval();
+            }
         }
         if (!ok) continue;
         snap->update = u;
@@ -461,7 +486,8 @@ void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap
         ++loaded;
     }
     if (loaded > 0) {
-        std::printf("resumed pool: %d snapshots from %s\n", loaded, pdir.c_str());
+        std::printf("resumed pool: %d snapshots from %s%s\n", loaded, pdir.c_str(),
+                    sharedActor ? " (shared actor)" : "");
     }
 }
 
@@ -594,15 +620,17 @@ int cmdBenchDevice(int argc, char** argv) {
         torch::Tensor rq = torch::rand({B}, opts);
         // R70 12-06：ahNet 的 forward 强制需要稀疏表征 cardT/actT，缺失会抛
         // runtime_error；旧 LSTM 路径不需要，故按 mc.ahNet 生成。
-        torch::Tensor card, actT;
+        torch::Tensor card, actT, legalMask;
         if (mc.ahNet) {
             card = torch::rand({B, texas::kCardTensor}, opts);
             actT = torch::rand({B, texas::kActTensor}, opts);
+            legalMask = torch::ones({B, texas::kNumActions}, opts);
         }
-        return std::make_tuple(node, seq, feat, sample, id, rq, card, actT);
+        return std::make_tuple(node, seq, feat, sample, id, rq, card, actT, legalMask);
     };
 
-    std::printf("\n%-5s %6s %14s %14s\n", "dev", "batch", "forward ms", "train ms");
+    std::printf("\n%-5s %6s %14s %14s %14s\n", "dev", "batch", "forward ms", "fwd_fp16 ms",
+                "train ms");
     for (const torch::Device& dev : devs) {
         for (int64_t B : batches) {
             texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
@@ -619,32 +647,66 @@ int cmdBenchDevice(int argc, char** argv) {
             auto& rq = std::get<5>(tup);
             auto& card = std::get<6>(tup);
             auto& actT = std::get<7>(tup);
+            auto& legalMask = std::get<8>(tup);
 
             auto sync = [&]() {
                 if (dev.type() == torch::kMPS) torch::mps::synchronize();
                 if (dev.type() == torch::kCUDA) torch::cuda::synchronize();
             };
+            auto runFwd = [&]() {
+                if (mc.ahNet) return actor->forwardAh(card, actT, legalMask);
+                return actor->forward(node, seq, feat, sample, id, rq, card, actT);
+            };
             // 预热：第一次前向会触发内核编译/内存分配，不计入。
-            for (int k = 0; k < 2; ++k) {
-                actor->forward(node, seq, feat, sample, id, rq, card, actT);
-                sync();
+            {
+                torch::NoGradGuard ng;
+                for (int k = 0; k < 2; ++k) {
+                    runFwd();
+                    sync();
+                }
             }
             // 吞吐口径：一段内不逐次同步（GPU 是异步队列），只在段末同步一次。
             // 真实训练要的是吞吐，不是单次延迟。
             sync();
             auto t1 = std::chrono::steady_clock::now();
-            for (int k = 0; k < iters; ++k) {
-                actor->forward(node, seq, feat, sample, id, rq, card, actT);
+            {
+                torch::NoGradGuard ng;
+                for (int k = 0; k < iters; ++k) runFwd();
             }
             sync();
             const double fwdMs =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1)
                     .count() / double(iters);
 
+            double fwd16Ms = -1.0;
+            if (mc.ahNet && dev.type() != torch::kCPU) {
+                try {
+                    torch::NoGradGuard ng;
+                    texas::nn::Actor actor16 = texas::nn::cloneActor(actor);
+                    actor16->to(dev, torch::kFloat16);
+                    actor16->eval();
+                    torch::Tensor c16 = card.to(torch::kFloat16);
+                    torch::Tensor a16 = actT.to(torch::kFloat16);
+                    for (int k = 0; k < 2; ++k) {
+                        actor16->forwardAh(c16, a16, legalMask);
+                        sync();
+                    }
+                    auto t16 = std::chrono::steady_clock::now();
+                    for (int k = 0; k < iters; ++k) actor16->forwardAh(c16, a16, legalMask);
+                    sync();
+                    fwd16Ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t16)
+                                  .count() /
+                              double(iters);
+                } catch (const std::exception&) {
+                    fwd16Ms = -1.0;
+                }
+            }
+
             sync();
             auto t2 = std::chrono::steady_clock::now();
             for (int k = 0; k < iters; ++k) {
-                auto logits = actor->forward(node, seq, feat, sample, id, rq, card, actT);
+                auto logits = runFwd();
                 auto loss = logits.sum();
                 opt->zero_grad();
                 loss.backward();
@@ -654,8 +716,8 @@ int cmdBenchDevice(int argc, char** argv) {
             const double trMs =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2)
                     .count() / double(iters);
-            std::printf("%-5s %6lld %14.3f %14.3f\n", deviceName(dev),
-                        static_cast<long long>(B), fwdMs, trMs);
+            std::printf("%-5s %6lld %14.3f %14.3f %14.3f\n", deviceName(dev),
+                        static_cast<long long>(B), fwdMs, fwd16Ms, trMs);
         }
     }
     return 0;
@@ -773,6 +835,7 @@ int cmdTrain(int argc, char** argv) {
         }
     }
 
+    const bool sharedCritic = sharedActor && mc.ahNet;
     if (sharedActor) {
         // 从两个座位的参数平均出发，然后把 actor1 指到同一个模块。之后再训练
         // 就是一个网络同时吃两个座位的数据；评估时存盘会写两份相同的 actor。
@@ -785,7 +848,19 @@ int cmdTrain(int argc, char** argv) {
             }
         }
         models.actor[1] = models.actor[0];
-        std::printf("shared actor: SB/BB 共用一套参数（初始化 = 两座位平均）\n");
+        if (sharedCritic) {
+            auto cp0 = models.critic[0]->parameters();
+            auto cp1 = models.critic[1]->parameters();
+            if (!cp0.empty() && cp0.size() == cp1.size()) {
+                for (size_t i = 0; i < cp0.size(); ++i) {
+                    cp0[i].data().mul_(0.5).add_(cp1[i].data(), 0.5);
+                }
+            }
+            models.critic[1] = models.critic[0];
+            std::printf("shared actor+critic: ahNet 单智能体模式（SB/BB 共用一套 actor 与 critic）\n");
+        } else {
+            std::printf("shared actor: SB/BB 共用一套参数（初始化 = 两座位平均）\n");
+        }
     }
 
     // R70：打印实际参数量。论文 8.6M = 1.8M Conv + 6.8M FC。论文严格模式下
@@ -996,12 +1071,16 @@ int cmdTrain(int argc, char** argv) {
         }
     }
     if (sharedActor && onDevice) trainActor[1] = trainActor[0];
+    if (sharedCritic && onDevice) trainCritic[1] = trainCritic[0];
 
     std::unique_ptr<texas::Learner> learners[2];
     for (int s = 0; s < 2; ++s) {
+        if (s == 1 && sharedActor && sharedCritic) continue;
         learners[s] = std::make_unique<texas::Learner>(trainActor[s], trainCritic[s], pcfg, device);
         if (!anchorDir.empty()) learners[s]->anchor = &anchorActor[s];
-        if (!resumeDir.empty()) learners[s]->loadOptimizers(resumeDir);
+        if (!resumeDir.empty()) {
+            learners[s]->loadOptimizers(resumeDir, s == 0 ? "" : "_s1");
+        }
     }
 
     // libtorch 的 C++ 前端没有 state_dict；同架构的参数顺序是确定的，按序 copy_。
@@ -1023,16 +1102,27 @@ int cmdTrain(int argc, char** argv) {
         if (device.type() == torch::kCUDA) torch::cuda::synchronize();
     }
 
-    // 12-06 perf（--mps-rollout）：让 rollout 的 actor/critic forward 也走设备侧。
-    // 设备副本在每轮更新后由 syncBackToCpu 写回 CPU models，所以下一次采样开始前
-    // 它们与 models 权重一致，可直接复用，无需额外同步。
-    // 收益依据：bench-device 显示 MPS batch2048 forward 比 CPU 单线程快 45×，
-    // train 快 15.4×；而 CPU 侧 profile 里 33% 耗在 NNPACK 的卷积核重打包。
-    if (onDevice && hasFlag(argc, argv, "--mps-rollout")) {
-        texas::setRolloutDeviceInfer(&trainActor[0], &trainActor[1], &trainCritic[0],
-                                     &trainCritic[1], device);
-        std::printf("rollout forward: 设备侧（%s，串行锁）\n",
-                    device.type() == torch::kMPS ? "mps" : "cuda");
+    const bool mpsRollout = onDevice && hasFlag(argc, argv, "--mps-rollout");
+    const bool mpsRolloutFp16 = mpsRollout && hasFlag(argc, argv, "--mps-rollout-fp16");
+    const int saveEvery = argInt(argc, argv, "--save-every", 1);
+    const int rolloutBatchArg = argInt(argc, argv, "--rollout-batch", -1);
+    const int mpsMinBatch = argInt(argc, argv, "--mps-min-batch", 64);
+    const int chunksPerWorkerArg = argInt(argc, argv, "--chunks-per-worker", -1);
+    if (mpsRollout) {
+        if (mc.ahNet) {
+            texas::configureRolloutDeviceInfer(&models.actor[0], &models.actor[1], device,
+                                               mpsRolloutFp16);
+            std::printf("rollout forward: 设备侧缓存（%s, %s, min-batch=%d）\n",
+                        device.type() == torch::kMPS ? "mps" : "cuda",
+                        mpsRolloutFp16 ? "fp16" : "fp32", mpsMinBatch);
+        } else {
+            texas::setRolloutDeviceInfer(&trainActor[0], &trainActor[1], &trainCritic[0],
+                                         &trainCritic[1], device);
+            std::printf("rollout forward: 设备侧（%s，串行锁）\n",
+                        device.type() == torch::kMPS ? "mps" : "cuda");
+        }
+    } else {
+        texas::clearRolloutDeviceCache();
     }
 
     // 每轮更新后把设备副本写回 CPU 行动模型；MPS/CUDA 先同步再拷，避免读到
@@ -1042,18 +1132,26 @@ int cmdTrain(int argc, char** argv) {
         if (device.type() == torch::kMPS) torch::mps::synchronize();
         if (device.type() == torch::kCUDA) torch::cuda::synchronize();
         for (int s = 0; s < 2; ++s) {
+            if (s == 1 && sharedActor) {
+                if (!sharedCritic) copyParams(*models.critic[s], *trainCritic[s]);
+                continue;
+            }
             copyParams(*models.actor[s], *trainActor[s]);
             copyParams(*models.critic[s], *trainCritic[s]);
+        }
+        if (mpsRollout && mc.ahNet) {
+            texas::configureRolloutDeviceInfer(&models.actor[0], &models.actor[1], device,
+                                               mpsRolloutFp16);
         }
     };
 
     texas::HistoricalPool pool;
     // 12-06：--resume 时恢复历史对手池（否则池空 ⇒ --historical-prob 1.0 退化）。
     if (!resumeDir.empty()) {
-        loadPool(pool, resumeDir, recentCap, archiveCap, mc);
+        loadPool(pool, resumeDir, recentCap, archiveCap, mc, sharedActor);
     }
     // R70：当前策略自己的 ELO（联赛里它也是一名成员；新快照继承这个分）。
-    double mainElo = 1500.0;
+    double mainElo = resumeDir.empty() ? 1500.0 : readMetaElo(resumeDir, 1500.0);
     texas::RolloutConfig rcfg;
     rcfg.games = games;
     // R70：--historical-prob 是论文口径的正式名（"一局里对手是历史快照的概率"），
@@ -1185,6 +1283,7 @@ int cmdTrain(int argc, char** argv) {
         rcfg.snapshotWeighted = (kBest <= 0);
         rcfg.kBest = kBest;
         pool.bestK = kBest;
+        pool.rebuildBest(kBest);
         std::printf("league auto: 全池 round-robin（ELO K=16 scale=400）| 每对 %d 手 | K-Best=%d"
                     " | 抽样=%s | 窗口 %d | champion-prob %.2f | PFSP beta=%.1f%s\n",
                     leagueRrHands, kBest, rcfg.snapshotWeighted ? "PFSP" : "ELO 前 K 均匀",
@@ -1213,6 +1312,16 @@ int cmdTrain(int argc, char** argv) {
     const bool paperStrict = mc.ahNet;
     if (paperStrict) {
         rcfg.paperStrict = true;
+        // 性能优化：rollout 阶段跳过逐步骤 critic 前向，改在采样后用大 batch 在设备上批量算完。
+        rcfg.deferCritic = true;
+        rcfg.mpsMinBatch = mpsMinBatch;
+        if (rolloutBatchArg >= 0) {
+            rcfg.rolloutBatch = rolloutBatchArg;
+        } else if (mpsRollout) {
+            rcfg.rolloutBatch = 2048;
+        } else {
+            rcfg.rolloutBatch = 0;
+        }
         // 1) 奖励：只保留终局 payoff 的 γ-return，去掉开天眼 potential shaping
         rcfg.oracleReward = false;
         rcfg.oracleCoef = 0.0f;
@@ -1415,23 +1524,28 @@ int cmdTrain(int argc, char** argv) {
         // 教师退火：前 teacherDecay 轮线性降到 0，之后纯自对局 PPO 接管。
         if (teacherDecay > 0) {
             const float scale = std::max(0.0f, 1.0f - float(lu - 1) / float(teacherDecay));
-            for (int s = 0; s < 2; ++s) learners[s]->config.teacherCoef = teacherCoef0 * scale;
+            for (int s = 0; s < 2; ++s) {
+                if (learners[s]) learners[s]->config.teacherCoef = teacherCoef0 * scale;
+            }
         }
         if (entropyFinal != entropy0) {
             const float f = (updates > 1) ? float(lu - 1) / float(updates - 1) : 1.0f;
             for (int s = 0; s < 2; ++s) {
-                learners[s]->config.entCoef = entropy0 + (entropyFinal - entropy0) * f;
+                if (learners[s]) {
+                    learners[s]->config.entCoef = entropy0 + (entropyFinal - entropy0) * f;
+                }
             }
         }
+        const auto tIter0 = std::chrono::steady_clock::now();
         std::array<std::vector<texas::Transition>, 2> tr;
         texas::RolloutStats stats;
         if (workers == 1) {
             texas::collectRollout(models, pool.empty() ? nullptr : &pool, rcfg, tr, stats);
         } else {
-            // 12-06 动态领取（work stealing）：原先按 workers 静态均分，牌局长度差异
-            // 很大，收尾阶段只剩 1–2 个线程还在跑（4,000 手 24 s、54,000 手 16 min，
-            // 规模 ×13.5 但耗时 ×40 的主因）。改成切成小块、谁跑完谁领下一块。
-            const int chunksPerWorker = 8;
+            // 流式大 batch（rolloutBatch > 0）本身已消除牌局长度尾延迟，默认每 worker 1 块
+            // 避免把并发局切太碎；旧版整批采样保持 chunksPerWorker=8 的 work stealing。
+            const int chunksPerWorker =
+                chunksPerWorkerArg > 0 ? chunksPerWorkerArg : (rcfg.rolloutBatch > 0 ? 1 : 8);
             const int chunkSize = std::max(1, rcfg.games / (workers * chunksPerWorker));
             const int nChunks = (rcfg.games + chunkSize - 1) / chunkSize;
             std::atomic<int> nextChunk{0};
@@ -1476,6 +1590,19 @@ int cmdTrain(int argc, char** argv) {
                 wb.stats = texas::RolloutStats{};
             }
         }
+        const auto tRollEnd = std::chrono::steady_clock::now();
+
+        // 延迟批量价值评估：在训练设备（MPS/CPU）上一次性用大 batch 算出所有 learner
+        // transition 的 t.value，再送进 GAE。
+        if (rcfg.deferCritic) {
+            const int64_t valBs = std::max<int64_t>(1024, pcfg.minibatch);
+            for (int s = 0; s < 2; ++s) {
+                if (tr[s].empty()) continue;
+                texas::evalCriticBatched(trainCritic[sharedCritic ? 0 : s], device, tr[s], valBs,
+                                         mpsRolloutFp16);
+            }
+        }
+        const auto tValEnd = std::chrono::steady_clock::now();
 
         double pg = 0, vl = 0, ent = 0, kl = 0, tea = 0, teaH = 0, teaM = 0, rtea = 0, retMean = 0,
                retStd = 0, valMean = 0, valStd = 0, valCorr = 0, rcrit = 0;
@@ -1484,121 +1611,149 @@ int cmdTrain(int argc, char** argv) {
 
         // R70 论文严格模式：单 iteration 样本量对齐论文 131,072
         // （8 MPI × 128 env × 128 step）。只在第一个 update 回显，避免刷屏。
+        const size_t totalSamples = tr[0].size() + tr[1].size();
         if (paperStrict && lu == 1) {
             const size_t n0 = tr[0].size(), n1 = tr[1].size();
             std::printf("  paper-strict samples/iter: seat0=%zu seat1=%zu total=%zu"
                         " | hands=%d | samples/hand=%.2f | paper 131072\n",
-                        n0, n1, n0 + n1, games,
-                        games > 0 ? double(n0 + n1) / double(games) : 0.0);
+                        n0, n1, totalSamples, games,
+                        games > 0 ? double(totalSamples) / double(games) : 0.0);
             std::fflush(stdout);
         }
 
         std::array<texas::BatchTensors, 2> batches;
         std::array<texas::ppo::Stats, 2> sts;
         std::array<bool, 2> hasBatch = {false, false};
-        for (int s = 0; s < 2; ++s) {
-            if (tr[s].empty()) continue;
-            texas::ppo::assignEpisodeReturns(tr[s], pcfg.gamma, pcfg.lambda);
-            texas::buildBatch(tr[s], batches[s]);
-            hasBatch[s] = true;
-        }
+        int statDiv = 2;
 
-        if (sharedActor) {
-            // 共享 actor：两个座位的 batch 依次走同一个 Adam（等价于把座位
-            // 当成同一策略的两半数据），critic 仍各训各的。
+        if (sharedActor && sharedCritic) {
+            // 单智能体合并批次：先按座位算完各自的 GAE，再合进同一份紧凑 ahOnly BatchTensors，
+            // 让 SB/BB 样本在每个 minibatch 内均匀混洗，且只上传一次到 MPS；上传前立刻释放 tr 省内存。
             for (int s = 0; s < 2; ++s) {
-                if (!hasBatch[s]) continue;
-                sts[s] = learners[0]->updateActorOnly(batches[s]);
-                // 非共享路径的 critic 在主更新里先跑 epochs 轮，再加额外轮数；
-                // 这里要显式补上主轮数，否则 extra=0 时 critic 完全不训练。
-                sts[s].vLoss = learners[s]->updateCriticOnly(
-                    batches[s], pcfg.epochs + pcfg.criticExtraEpochs);
+                if (!tr[s].empty()) texas::ppo::assignEpisodeReturns(tr[s], pcfg.gamma, pcfg.lambda);
             }
-            // 教师回放：两个座位的样本进同一个池，只更新共享 actor。
-            if (teacherReplay > 0 && learners[0]->config.teacherCoef > 0.0f) {
-                for (int s = 0; s < 2; ++s) {
-                    if (!hasBatch[s]) continue;
-                    for (const texas::Transition& t : tr[s]) {
-                        if (!t.hasTeacher) continue;
-                        texas::TeacherSample ts;
-                        ts.node = t.node;
-                        ts.seq = t.seq;
-                        ts.q = t.teacherQ;
-                        ts.rangeEq = t.rangeEq;
-                        ts.actions = t.actions;
-                        replay[0].push_back(std::move(ts));
-                        while (static_cast<int>(replay[0].size()) > teacherReplay * 2) {
-                            replay[0].pop_front();
-                        }
-                    }
-                }
-                const float rcoef = learners[0]->config.teacherCoef * teacherReplayCoef;
-                if (rcoef > 0.0f && replay[0].size() >= 8) {
-                    rtea += learners[0]->distill(replay[0], teacherReplaySteps, rcoef,
-                                                 pcfg.teacherTemp, pcfg.minibatch);
-                }
+            std::vector<texas::Transition> merged;
+            merged.reserve(totalSamples);
+            for (int s = 0; s < 2; ++s) {
+                merged.insert(merged.end(), std::make_move_iterator(tr[s].begin()),
+                              std::make_move_iterator(tr[s].end()));
+                tr[s].clear();
+                tr[s].shrink_to_fit();
             }
-            if (criticReplay > 0) {
-                for (int s = 0; s < 2; ++s) {
-                    if (!hasBatch[s]) continue;
-                    for (const texas::Transition& t : tr[s]) {
-                        texas::CriticSample cs;
-                        cs.node = t.node;
-                        cs.seq = t.seq;
-                        cs.extra = t.extra;
-                        cs.ret = t.ret;
-                        criticMemory[s].push_back(std::move(cs));
-                        while (static_cast<int>(criticMemory[s].size()) > criticReplay) {
-                            criticMemory[s].pop_front();
-                        }
-                    }
-                    rcrit += learners[s]->updateCriticReplay(criticMemory[s], criticReplayEpochs,
-                                                             pcfg.minibatch);
-                }
+            if (!merged.empty()) {
+                texas::buildBatch(merged, batches[0], 1e-6f, /*ahOnly=*/true);
+                merged.clear();
+                merged.shrink_to_fit();
+                sts[0] = learners[0]->update(batches[0]);
+                hasBatch[0] = true;
+                statDiv = 1;
             }
         } else {
             for (int s = 0; s < 2; ++s) {
-                if (!hasBatch[s]) continue;
-                sts[s] = learners[s]->update(batches[s]);
-                // 价值回放：把这一轮的 (状态, 回报) 存进跨轮池，再在池上多跑几轮
-                // critic。actor 更新完之后才做，避免影响本轮的重要性比值。
-                if (criticReplay > 0) {
-                    for (const texas::Transition& t : tr[s]) {
-                        texas::CriticSample cs;
-                        cs.node = t.node;
-                        cs.seq = t.seq;
-                        cs.extra = t.extra;
-                        cs.ret = t.ret;
-                        criticMemory[s].push_back(std::move(cs));
-                        while (static_cast<int>(criticMemory[s].size()) > criticReplay) {
-                            criticMemory[s].pop_front();
-                        }
-                    }
-                    rcrit += learners[s]->updateCriticReplay(criticMemory[s], criticReplayEpochs,
-                                                             pcfg.minibatch);
+                if (tr[s].empty()) continue;
+                texas::ppo::assignEpisodeReturns(tr[s], pcfg.gamma, pcfg.lambda);
+                texas::buildBatch(tr[s], batches[s], 1e-6f, /*ahOnly=*/paperStrict);
+                hasBatch[s] = true;
+            }
+            if (paperStrict && teacherReplay == 0 && criticReplay == 0) {
+                for (int s = 0; s < 2; ++s) {
+                    tr[s].clear();
+                    tr[s].shrink_to_fit();
                 }
-                if (teacherReplay > 0 && learners[s]->config.teacherCoef > 0.0f) {
-                    for (const texas::Transition& t : tr[s]) {
-                        if (!t.hasTeacher) continue;
-                        texas::TeacherSample ts;
-                        ts.node = t.node;
-                        ts.seq = t.seq;
-                        ts.q = t.teacherQ;
-                        ts.rangeEq = t.rangeEq;
-                        ts.actions = t.actions;
-                        replay[s].push_back(std::move(ts));
-                        while (static_cast<int>(replay[s].size()) > teacherReplay) {
-                            replay[s].pop_front();
+            }
+            if (sharedActor) {
+                for (int s = 0; s < 2; ++s) {
+                    if (!hasBatch[s]) continue;
+                    sts[s] = learners[0]->updateActorOnly(batches[s]);
+                    sts[s].vLoss = learners[s]->updateCriticOnly(
+                        batches[s], pcfg.epochs + pcfg.criticExtraEpochs);
+                }
+                if (teacherReplay > 0 && learners[0]->config.teacherCoef > 0.0f) {
+                    for (int s = 0; s < 2; ++s) {
+                        if (!hasBatch[s]) continue;
+                        for (const texas::Transition& t : tr[s]) {
+                            if (!t.hasTeacher) continue;
+                            texas::TeacherSample ts;
+                            ts.node = t.node;
+                            ts.seq = t.seq;
+                            ts.q = t.teacherQ;
+                            ts.rangeEq = t.rangeEq;
+                            ts.actions = t.actions;
+                            replay[0].push_back(std::move(ts));
+                            while (static_cast<int>(replay[0].size()) > teacherReplay * 2) {
+                                replay[0].pop_front();
+                            }
                         }
                     }
-                    const float rcoef = learners[s]->config.teacherCoef * teacherReplayCoef;
-                    if (rcoef > 0.0f && replay[s].size() >= 8) {
-                        rtea += learners[s]->distill(replay[s], teacherReplaySteps, rcoef,
+                    const float rcoef = learners[0]->config.teacherCoef * teacherReplayCoef;
+                    if (rcoef > 0.0f && replay[0].size() >= 8) {
+                        rtea += learners[0]->distill(replay[0], teacherReplaySteps, rcoef,
                                                      pcfg.teacherTemp, pcfg.minibatch);
+                    }
+                }
+                if (criticReplay > 0) {
+                    for (int s = 0; s < 2; ++s) {
+                        if (!hasBatch[s]) continue;
+                        for (const texas::Transition& t : tr[s]) {
+                            texas::CriticSample cs;
+                            cs.node = t.node;
+                            cs.seq = t.seq;
+                            cs.extra = t.extra;
+                            cs.ret = t.ret;
+                            criticMemory[s].push_back(std::move(cs));
+                            while (static_cast<int>(criticMemory[s].size()) > criticReplay) {
+                                criticMemory[s].pop_front();
+                            }
+                        }
+                        rcrit += learners[s]->updateCriticReplay(criticMemory[s],
+                                                                 criticReplayEpochs,
+                                                                 pcfg.minibatch);
+                    }
+                }
+            } else {
+                for (int s = 0; s < 2; ++s) {
+                    if (!hasBatch[s]) continue;
+                    sts[s] = learners[s]->update(batches[s]);
+                    if (criticReplay > 0) {
+                        for (const texas::Transition& t : tr[s]) {
+                            texas::CriticSample cs;
+                            cs.node = t.node;
+                            cs.seq = t.seq;
+                            cs.extra = t.extra;
+                            cs.ret = t.ret;
+                            criticMemory[s].push_back(std::move(cs));
+                            while (static_cast<int>(criticMemory[s].size()) > criticReplay) {
+                                criticMemory[s].pop_front();
+                            }
+                        }
+                        rcrit += learners[s]->updateCriticReplay(criticMemory[s],
+                                                                 criticReplayEpochs,
+                                                                 pcfg.minibatch);
+                    }
+                    if (teacherReplay > 0 && learners[s]->config.teacherCoef > 0.0f) {
+                        for (const texas::Transition& t : tr[s]) {
+                            if (!t.hasTeacher) continue;
+                            texas::TeacherSample ts;
+                            ts.node = t.node;
+                            ts.seq = t.seq;
+                            ts.q = t.teacherQ;
+                            ts.rangeEq = t.rangeEq;
+                            ts.actions = t.actions;
+                            replay[s].push_back(std::move(ts));
+                            while (static_cast<int>(replay[s].size()) > teacherReplay) {
+                                replay[s].pop_front();
+                            }
+                        }
+                        const float rcoef = learners[s]->config.teacherCoef * teacherReplayCoef;
+                        if (rcoef > 0.0f && replay[s].size() >= 8) {
+                            rtea += learners[s]->distill(replay[s], teacherReplaySteps, rcoef,
+                                                         pcfg.teacherTemp, pcfg.minibatch);
+                        }
                     }
                 }
             }
         }
+        const auto tUpdEnd = std::chrono::steady_clock::now();
 
         for (int s = 0; s < 2; ++s) {
             if (!hasBatch[s]) continue;
@@ -1630,6 +1785,12 @@ int cmdTrain(int argc, char** argv) {
 
         const auto now = std::chrono::steady_clock::now();
         const double secs = std::chrono::duration<double>(now - t0).count();
+        const double iterSecs = std::chrono::duration<double>(now - tIter0).count();
+        const double rollSecs = std::chrono::duration<double>(tRollEnd - tIter0).count();
+        const double valSecs = std::chrono::duration<double>(tValEnd - tRollEnd).count();
+        const double updSecs = std::chrono::duration<double>(tUpdEnd - tValEnd).count();
+        const double handsPerSec = iterSecs > 0.0 ? double(stats.games) / iterSecs : 0.0;
+        const double sampPerSec = iterSecs > 0.0 ? double(totalSamples) / iterSecs : 0.0;
         const double winPct =
             stats.games > 0 ? 100.0 * double(stats.sbWins) / double(stats.games) : 0.0;
         const double sdPct =
@@ -1640,19 +1801,29 @@ int cmdTrain(int argc, char** argv) {
         const double foldPct = stats.decisions > 0
                                    ? 100.0 * double(stats.folds) / double(stats.decisions)
                                    : 0.0;
-        std::printf(
-            "  %6d %7d %7.1f %6.1f %6.1f %6.1f %8.4f %8.4f %7.3f %6.1e %7.2f | ret %.3f±%.3f"
-            " val %.3f±%.3f c%.2f tea %.2f/%.2f/%.2f rce %.2f cr %.3f aux %.4f/%.3f %.2f/%.2f"
-            " opp %.4f/%.3f %.2f/%.2f fax %lld/%lld/%lld\n",
-            u, stats.games, winPct, sdPct, jamPct, foldPct, pg / 2, vl / 2, ent / 2, kl / 2,
-            double(lu) / secs, retMean / 2, retStd / 2, valMean / 2, valStd / 2, valCorr / 2,
-            tea / 2, teaH / 2, teaM / 2, rtea / 2, rcrit / 2,
-            auxMse / 2, auxMae / 2, auxPred / 2, auxLab / 2,
-            oppMse / 2, oppMae / 2, oppPred / 2, oppLab / 2, stats.badFoldTargets,
-            stats.badFoldFixes, stats.badCallTargets);
+        const double d = double(statDiv);
+        if (paperStrict) {
+            std::printf(
+                "  %6d %7d %7.1f %6.1f %6.1f %6.1f %8.4f %8.4f %7.3f %6.1e %7.2f | ret %.3f±%.3f"
+                " val %.3f±%.3f c%.2f | t=%.2fs(roll=%.2f val=%.2f upd=%.2f) %.0f h/s %.0f samp/s\n",
+                u, stats.games, winPct, sdPct, jamPct, foldPct, pg / d, vl / d, ent / d, kl / d,
+                double(lu) / secs, retMean / d, retStd / d, valMean / d, valStd / d, valCorr / d,
+                iterSecs, rollSecs, valSecs, updSecs, handsPerSec, sampPerSec);
+        } else {
+            std::printf(
+                "  %6d %7d %7.1f %6.1f %6.1f %6.1f %8.4f %8.4f %7.3f %6.1e %7.2f | ret %.3f±%.3f"
+                " val %.3f±%.3f c%.2f tea %.2f/%.2f/%.2f rce %.2f cr %.3f aux %.4f/%.3f %.2f/%.2f"
+                " opp %.4f/%.3f %.2f/%.2f fax %lld/%lld/%lld | t=%.2fs %.0f h/s\n",
+                u, stats.games, winPct, sdPct, jamPct, foldPct, pg / d, vl / d, ent / d, kl / d,
+                double(lu) / secs, retMean / d, retStd / d, valMean / d, valStd / d, valCorr / d,
+                tea / d, teaH / d, teaM / d, rtea / d, rcrit / d,
+                auxMse / d, auxMae / d, auxPred / d, auxLab / d,
+                oppMse / d, oppMae / d, oppPred / d, oppLab / d, stats.badFoldTargets,
+                stats.badFoldFixes, stats.badCallTargets, iterSecs, handsPerSec);
+        }
         std::fflush(stdout);
 
-        if (evalEvery > 0 && (u % evalEvery == 0 || u == updates)) {
+        if (evalEvery > 0 && (u % evalEvery == 0 || u == updateOffset + updates)) {
             const texas::EvalResult vr = texas::evalVsRule(models.actor, evalGames, 12345 + u);
             const texas::EvalResult vn = texas::evalVsRandom(models.actor, evalGames, 54321 + u);
             const texas::EvalResult vs = texas::evalSelfPlay(models.actor, evalGames / 2, 777 + u);
@@ -1758,6 +1929,28 @@ int cmdTrain(int argc, char** argv) {
                     std::fclose(f);
                 }
                 std::fflush(stdout);
+            } else {
+                // 无外部基线时也落盘内部锚点（rule / random / solid），供 plot_train.py 实时绘图。
+                const texas::EvalResult vso =
+                    texas::evalVsSolid(models.actor, evalGames, 31337 + u);
+                std::printf("         [eval] solid %+6.2f±%.2f\n", vso.chipsPerHand, vso.stderr);
+                const std::string logPath = outDir + "/metric_log.csv";
+                std::error_code ec;
+                std::filesystem::create_directories(outDir, ec);
+                if (!std::filesystem::exists(logPath)) {
+                    std::FILE* f = std::fopen(logPath.c_str(), "w");
+                    if (f) {
+                        std::fprintf(f, "update,h2h,rule,random,solid,best_h2h,is_best\n");
+                        std::fclose(f);
+                    }
+                }
+                std::FILE* f = std::fopen(logPath.c_str(), "a");
+                if (f) {
+                    std::fprintf(f, "%d,0.0000,%.3f,%.3f,%.3f,0.0000,0\n", u, vr.chipsPerHand,
+                                 vn.chipsPerHand, vso.chipsPerHand);
+                    std::fclose(f);
+                }
+                std::fflush(stdout);
             }
 
             // ---- R63 P0-4 / R70：联赛自动化（全池 round-robin → ELO）----
@@ -1840,20 +2033,34 @@ int cmdTrain(int argc, char** argv) {
             // R70：快照就是"当前的自己"，继承当前策略的 ELO（否则每次 push 都会
             // 把新成员塞回 1500 的中位段，前 K 名单与真实强弱脱钩）。
             snap->elo = mainElo;
-            for (int s = 0; s < 2; ++s) {
-                snap->actor[s] = texas::nn::cloneActor(models.actor[s]);
-                snap->actor[s]->eval();
+            if (sharedActor) {
+                snap->actor[0] = texas::nn::cloneActor(models.actor[0]);
+                snap->actor[0]->eval();
+                snap->actor[1] = snap->actor[0];
+            } else {
+                for (int s = 0; s < 2; ++s) {
+                    snap->actor[s] = texas::nn::cloneActor(models.actor[s]);
+                    snap->actor[s]->eval();
+                }
             }
             // 快照同时进 recent（滚动）和 archive（几何间隔）。recent 让对手记得
             // 自己最近什么样，archive 防止策略跑偏后再也遇不到早期的自己。
             pool.push(snap, recentCap, archiveCap);
             // 12-06：池持久化——续跑后要能恢复历史对手，否则 --historical-prob 1.0
             // 在空池上会退化成纯自对局，训练分布与原进程不同。
-            savePool(pool, outDir);
+            if (saveEvery > 0) savePool(pool, outDir);
 
         }
-        saveModels(models.actor, models.critic, outDir, u, mainElo);
-        for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
+        if (saveEvery > 0 && (u % saveEvery == 0)) {
+            saveModels(models.actor, models.critic, outDir, u, mainElo);
+            if (sharedActor && sharedCritic) {
+                learners[0]->saveOptimizers(outDir);
+            } else {
+                for (int s = 0; s < 2; ++s) {
+                    if (learners[s]) learners[s]->saveOptimizers(outDir, s == 0 ? "" : "_s1");
+                }
+            }
+        }
 #ifdef __APPLE__
         // 12-06：每轮清一次 MPS 缓存池。不清的话 allocator 只增不减，
         // u12 就撞 42.43 GB 上限抛 OOM（实测）。
@@ -1863,9 +2070,18 @@ int cmdTrain(int argc, char** argv) {
 #endif
     }
 
-    saveModels(models.actor, models.critic, outDir, updateOffset + updates, mainElo);
-    for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
-    std::printf("models saved to %s\n", outDir.c_str());
+    if (saveEvery > 0) {
+        saveModels(models.actor, models.critic, outDir, updateOffset + updates, mainElo);
+        if (sharedActor && sharedCritic) {
+            learners[0]->saveOptimizers(outDir);
+        } else {
+            for (int s = 0; s < 2; ++s) {
+                if (learners[s]) learners[s]->saveOptimizers(outDir, s == 0 ? "" : "_s1");
+            }
+        }
+        std::printf("models saved to %s\n", outDir.c_str());
+    }
+    texas::clearRolloutDeviceCache();
     return 0;
 }
 

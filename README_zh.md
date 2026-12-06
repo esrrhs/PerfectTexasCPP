@@ -8,262 +8,208 @@
 
 [**English**](README.md) | [**中文说明**](README_zh.md)
 
-**PerfectTexasCPP** 是单挑无限注德州扑克（Heads-Up No-Limit Hold'em，200BB）的端到端自对局强化学习
-引擎：规则、特征、网络、采样、PPO 更新、外部评测全部用**纯 C++17 + LibTorch** 实现，核心循环不依赖 Python。
-算法复现 **AlphaHoldem（AAAI-22）** 的 Trinal-Clip PPO + 伪孪生网络 + K-Best Self-Play，
-以 **Slumbot 公开接口** 作为外部基准。
+**PerfectTexasCPP** 是单挑无限注德州扑克（Heads-Up No-Limit Hold'em，200BB）的端到端自对局强化学习引擎：规则、张量编码、神经网络、流式自对局采样、PPO 更新与外部评测全部采用**纯 C++17 + LibTorch** 实现，核心训练与推理循环零 Python 依赖。项目完整复现 **AlphaHoldem（AAAI-22）**（*High-Performance Artificial Intelligence for Heads-Up No-Limit Poker via End-to-End Reinforcement Learning*）：无手工特征的多维张量表征、8.6M 伪孪生网络、Trinal-Clip PPO 与 K-Best Self-Play，并支持全链路 GPU 加速（Apple MPS / CUDA）、断点续跑、定期锚点评估与实时训练曲线绘图。
 
 ---
 
-### 算法渊源与致敬
-
-- **[AlphaHoldem](https://ojs.aaai.org/index.php/AAAI/article/view/20382)**（AAAI-22，*Mastering Complex Card Game
-  with a Human-like Approach*，即《以类人方法掌握复杂牌类游戏》）：本项目的直接骨架。Trinal-Clip PPO
-  （`Ltcp` + `Ltcv`、δ1=3）、两条参数隔离的 ConvNet + 全连接融合、K-Best Self-Play 与 Elo 联赛、
-  每局只收主智能体座位样本，全部来自该论文；由 `--ah-net` 触发的**论文严格模式**在代码层强制这些约束，
-  命令行不可覆盖。
-- **ACPC 规则口径**：50/100 盲注、20,000 筹码（200BB）、每街无加注上限、任意整数下注额，
-  与年度计算机扑克竞赛（ACPC）一致，详见 [docs/RULES.md](docs/RULES.md)。
-- **Slumbot**：公开接口的成熟基准，规则与本项目完全一致，用作唯一外部评测口径。
-
----
-
-## 训练架构与流水线
+## 系统架构与训练流水线
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 1. 规则引擎与特征                                                            │
-│    HUState（POD 结构，可拷贝/重放）──► 底牌·公共牌·行为序列张量 ──► 动作特征 │
+│ 1. ACPC 规则引擎与稀疏张量编码（CPU）                                        │
+│    HUState（POD）──► 牌面张量 [6×4×13] + 动作历史张量 [24×4×9]               │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 2. 多线程自对局采样（CPU）                                                   │
-│    学习者座位 + 对手座位；对手来自 K-Best Elo 联赛池                         │
+│ 2. 流式大 Batch 自对局采样（MPS/CUDA FP16 或 FP32）                          │
+│    常驻活跃牌局池（M=4096）打完即补；多快照 K-Best Elo 设备侧推理缓存        │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 3. 终局结算与回报                                                            │
-│    游戏奖励：终局净筹码 → γ 回报（γ=0.999, λ=0.95）                          │
+│ 3. 延迟批量价值评估与回报计算（MPS/CUDA）                                    │
+│    仅保留主智能体座位样本；纯终局游戏奖励 ──► GAE（γ=0.999, λ=0.95）         │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 4. Trinal-Clip PPO                                                           │
-│    Ltcp + Ltcv；δ1 放宽负优势比值上界；价值目标按双方投入截断                │
+│ 4. Trinal-Clip PPO 更新（MPS/CUDA FP32）                                     │
+│    Ltcp（负优势 δ1=3）+ Ltcv（按双方已投入筹码截断价值目标）；熵系数 0       │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 5. 联赛与检查点                                                              │
-│    快照带 Elo 分，全池两两循环更新；原子落盘权重 + Adam 状态 + 元数据        │
-└───────────────────────────────────┬──────────────────────────────────────────┘
-                                    ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ 6. 评测                                                                      │
-│    内部锚点（solid/rule/mix…）防崩坏；外部 Slumbot 逐手 CSV → 全下 EV 调整   │
+│ 5. K-Best 联赛、检查点与监控                                                 │
+│    全池循环赛 Elo（K=8）──► 权重 / Adam 状态 / 历史池 / meta.txt             │
+│    定期评估 ──► metric_log.csv ──► tools/plot_train.py（curve.png）          │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1. 规则引擎
+### 1. 规则引擎与 9 槽动作空间
 
-- 单挑 NLHE，盲注 50/100，起始 20,000（200BB），每手重置（Doyle's Game）。
-- 座位固定：0 = 小盲（按钮，翻前先动、翻后后动），1 = 大盲。
-- 每街加注无上限；合法下注额为任意整数，只需 ≥ 最小加注、≤ 全下。
-- 状态是纯 POD（`HUState`），一手牌可完整拷贝、重放、逐决策审计。
+- **规则**：单挑 NLHE，盲注 50/100，起始筹码 20,000（200BB），每手重置（Doyle's Game），每街无加注次数上限（对齐 ACPC，详见 [docs/RULES.md](docs/RULES.md)）。
+- **动作空间（`nb = 9`）**：
 
-### 2. 动作空间（9 槽）
-
-| 槽 | 含义 |
-|---|---|
-| 0 | 弃牌 |
-| 1 | 过牌（仅 `need == 0` 时合法） |
-| 2 | 跟注（`need > 0`） |
-| 3–7 | 五个加注尺寸档 |
-| 8 | 全下 |
-
-加注金额由固定 5 档公式给出，不是尺寸区间带：
-
-```
-raiseTo = callTo + round(f × (pot + need))      f ∈ {0.5, 0.75, 1, 1.5, 2}
-callTo  = contrib[p] + need
-```
-
-低于 `minRaiseTo` 的档跳过，达到 `maxRaiseTo` 的档交给全下槽。动作张量列号与槽号同源：
-`actOptionOf` 用 `ratio = (delta − needBefore) / (potBefore + needBefore)` 反查，`kActOptions ==
-kNumActions == 9` 由 `static_assert` 绑定。历史条目记录 `needBefore`，保证编码与生成动作时口径一致。
-
-### 3. 网络（8.6M 伪孪生）
-
-| 部分 | 参数量 | 说明 |
+| 槽位 | 动作 | 合法条件 |
 |---|---|---|
-| ConvNet ×2 | 1,686,144 | 两条并行卷积（w1=96 / w2=192 / w3=384），参数隔离，分别吃牌面与行为序列 |
-| 全连接融合 | 6,915,954 | 两条 Conv 输出拼接 → 1019 隐层 → 策略头 |
-| **Actor** | **8,602,098** | 严格模式全部参数参与前向与梯度，无辅助头、无残差支路 |
-| Critic | 7,655,447 | 训练期额外吃 108 维完美信息，部署期不使用 |
+| `0` | 弃牌（Fold） | `need > 0` |
+| `1` | 过牌（Check） | `need == 0` |
+| `2` | 跟注（Call） | `need > 0` |
+| `3–7` | 5 档固定底池比例加注 | `raiseTo = callTo + round(f × (pot + need))`，`f ∈ {0.5, 0.75, 1.0, 1.5, 2.0}` |
+| `8` | 全下（All-in） | `maxRaiseTo` |
 
-严格模式下 actor **不拼接 388 维手工 `node` 特征**，只读取两条 ConvNet 的输出与动作特征；
-aux / opp / rng 共十个辅助全连接层不注册、不参与前向。旧 LSTM 路径（`!ahNet`）保留，
-用于历史检查点与对照实验。
+加注槽 `3–7` 与 5 个比例档严格一一固定绑定（低档低于 `minRaiseTo` 被跳过时绝不左移高档），与动作张量 9 列严格同源（`kActOptions == kNumActions == 9`）。
 
-### 4. 自对局采样与联赛
+### 2. 状态表征与 8.6M 伪孪生网络
 
-每局随机指定学习者座位，另一座位由对手池决定。历史快照带 Elo 分，全池两两循环更新
-（K=16、scale=400），每局从 Elo 前 **K=8** 中均匀采样；论文严格模式强制 `historicalProb=1.0`，
-训练池内只有当前策略与历史快照（规则/随机/脚本机器人只作评估锚点）。每局只把学习者座位的
-决策样本写进经验，丢弃对手座位样本，避免离线策略（off-policy）污染。
+- **牌面张量（`6 × 4 × 13`）**：手牌、翻牌、转牌、河牌、全部公牌、手牌+公牌。
+- **动作张量（`24 × 4 × 9`）**：4 条街 × 每街最近 6 步；每通道 4 行为 `[小盲动作, 大盲动作, 两家之和, 合法动作掩码]`，历史通道保留当时节点的完整合法掩码（对齐论文 Figure 3）。
+- **纯端到端（`--ah-net`）**：不输入任何手工特征（`node`、`actFeat`、`rangeEq`、`extra` 全部移除）。
 
-### 5. Trinal-Clip PPO
+| 模块 | 结构 | 参数量 |
+|---|---|---:|
+| Card ConvNet | `Conv2d`：`6 → 96 → 192 → 384`（k=3，步长 1/2/2） | 835,296 |
+| Action ConvNet | `Conv2d`：`24 → 96 → 192 → 384`（k=3，步长 1/2/2） | 850,848 |
+| 全连接融合与策略头 | `2688 → 1019 → 1019 → 1019 → 2038 → 9` | 6,915,962 |
+| **Actor 合计** | 直接 9 输出掩码策略头（全活无注水） | **8,602,106** |
+| **共享 Critic** | 独立双 ConvNet + `2688 → 1019×4 → 1` | **7,545,395** |
 
-- **奖励**：只有终局净筹码折算的 γ 回报，没有 oracle 奖励、没有奖励成形（论文第 75 行明确指出，
-  驱动模型学习的唯一力量就是游戏奖励；严格模式 `oracle=0`）。
-- **损失**：只有 `Ltcp + Ltcv`。δ1=3 把负优势样本的比值上界从 1+ε 放宽到 δ1；
-  价值目标按双方已投入筹码 `clamp(R, −cme, +copp)` 截断。
-- **超参**：Adam 学习率 3e-4、PPO 裁剪 0.2、熵系数 0、小批量 512、每轮 4 个 epoch、
-  γ=0.999、λ=0.95。
+### 3. Trinal-Clip PPO 与 K-Best Self-Play
 
-### 6. 检查点与续训
+- **奖励**：仅使用终局净筹码游戏奖励（`oracle = 0`），经 GAE（`γ = 0.999`、`λ = 0.95`）计算优势与回报。
+- **策略损失（`L_tcp`）**：正优势走标准 PPO `min(r·Â, clip(r, 1−ε, 1+ε)·Â)`；负优势按论文式 (3) 将比值上界放宽至 `δ1 = 3`（`max(surr, clip(r, 1−ε, δ1)·Â)`）。
+- **价值损失（`L_tcv`）**：按决策时双方已投入筹码截断目标回报 `clamp(R, −contribMe, +contribOpp)`。
+- **单智能体 K-Best Self-Play**：每局只收集学习者座位的样本；对手从全池两两循环赛 Elo（`K = 16`、`scale = 400`）排名前 **K = 8** 的历史快照中均匀抽取。
 
-`meta.txt` 记录 `action_space` 版本；加载时会校验，19 槽旧检查点会被显式拒绝（错误信息含
-「动作空间不兼容」）。权重、Adam 一阶/二阶矩、更新计数与联赛快照原子落盘，
-用 `--resume DIR` 续训时需保持与首轮相同的网络参数。
+### 4. GPU 加速与实测吞吐
 
-### 7. 评测
+在 **Apple M1 Pro（10 核 CPU、32 GiB 统一内存、16 核 GPU）** 的半系统资源约束（**≤ 5 核 CPU、≤ 16 GiB 内存**）下，8.6M 论文全规模网络（`54,000` 手/轮）实测：
 
-- **内部锚点**：`rule / random / pro / search / solid / mix`，只用于发现机制性崩坏。
-- **外部**：Slumbot 公开接口，逐手 CSV 由 `tools/ext_report.py` 做**全下 EV 调整**后算均值 ± SE；
-  两侧比较用 `tools/ext_compare.py`，样本量规划用 `tools/ext_power.py`。
-- **吞吐**：单会话串行 3.1 秒/手（`--delay-ms 150`），1,500 手 ≈78 分钟。
+| 运行配置 | 吞吐（手/秒） | 样本/秒 | CPU 占用 | 峰值内存 |
+|---|---:|---:|---:|---:|
+| 空池，`mb=16384`，`epochs=1`，MPS FP16 采样 | **1,464 h/s** | 3,020 samp/s | 0.11 核 | 8.55 GiB |
+| 空池，`mb=16384`，`epochs=4`，MPS FP16 采样 | **515 h/s** | 1,074 samp/s | 0.06 核 | 9.87 GiB |
+| 真实 K=8 历史池 + 每轮落盘（`epochs=1`） | **945 h/s** | 1,938 samp/s | 0.43 核 | 15.20 GiB |
+| 真实 K=8 历史池 + 每轮落盘（`epochs=4`） | **405 h/s** | 826 samp/s | 0.25 核 | 16.00 GiB |
+
+### 5. 断点续跑、定期评估与实时绘图
+
+- **断点续跑（`--resume DIR`）**：每轮落盘 `actor0/1.pt`、`critic0/1.pt`、`actor_opt.pt`、`critic_opt.pt`、`meta.txt`（含 `action_space=9`、`update`、`elo`）以及 `<out>/pool/`（所有快照权重与 `pool.csv`）。续跑自动接续轮次计数、Elo、优化器动量与 K-Best 历史池。
+- **定期评估（`--eval-every N`）**：按间隔运行内部锚点对局（`rule`、`random`、`solid`、`self`）与全池循环赛 Elo，并自动追加 `<out>/metric_log.csv`。
+- **实时绘图**：`tools/plot_train.py` 读取 `metric_log.csv` 与训练日志，输出 4 联监控图（内部锚点、PPO 损失、策略熵/KL、`hands/s` 吞吐与 ETA）。
 
 ---
 
 ## 构建与测试
 
-依赖：C++17 编译器、CMake ≥3.16、LibTorch 2.5.1（CPU 版即可）、CURL。
+依赖：C++17 编译器、CMake ≥ 3.16、LibTorch 2.5.1、libcurl。
 
 ```bash
-# LibTorch（macOS arm64 示例，其它平台替换为对应官方包）
+# 下载 LibTorch（以 macOS arm64 为例；Linux/CUDA 请替换为对应官方包）
 curl -L -o /tmp/libtorch.zip \
   https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.5.1.zip
 unzip -q /tmp/libtorch.zip -d ~
 
 cmake -S . -B build -DCMAKE_PREFIX_PATH=$HOME/libtorch -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j5
 ctest --test-dir build --output-on-failure
 ```
 
-测试覆盖规则合法性、9 槽动作与 5 档金额、动作张量与槽同源、网络前后向、GAE / Trinal-Clip 数值、
-`paperStrict` 单座位采样、检查点序列化与旧动作空间拒绝。持续集成
-（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）在 Ubuntu 与 macOS 上各跑一遍全量编译与单测。
+全量单测（`build/perfecttexas_tests`，50,055 条断言）覆盖 ACPC 规则、固定 9 槽加注、张量/槽同源、历史合法掩码、8.6M 网络前后向、Trinal-Clip PPO、流式采样、延迟价值评估与检查点校验。
 
 ---
 
-## 训练指南
+## 使用指南
+
+### 启动训练（论文严格模式 + GPU 全链路加速）
 
 ```bash
-# 论文严格模式（--ah-net 自动置 paperStrict：只有游戏奖励、只有 Ltcp+Ltcv、单座位样本）
-./build/perfecttexas train --ah-net --shared-actor --hidden 1019 \
-  --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --games 54000 --updates 50000 --workers 6 \
-  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 --minibatch 512 \
-  --k-best 8 --historical-prob 1.0 --league-auto --out ckpt
-
-# 续训：网络参数必须与首轮一致，其余照旧
-./build/perfecttexas train ... --resume ckpt
-
-# 小规模冒烟（默认 LSTM 路径）
-./build/perfecttexas train --games 50 --updates 1 --workers 2 --out ckpt_smoke
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
+  --ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 \
+  --gamma 0.999 --gae-lambda 0.95 \
+  --device mps --mps-rollout --mps-rollout-fp16 \
+  --workers 1 --threads 1 --rollout-batch 4096 \
+  --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
+  --historical-prob 1.0 --k-best 8 --league-auto \
+  --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
+  --out ~/models/r70_paper
 ```
 
-每轮更新打印损失 / 熵 / KL / 回报；`policy-stats` 给出自对局动作分布（翻前开牌、
-大盲应对、翻牌下注频率），用于检查策略是否塌缩成单一动作。
+- **断点续跑**：追加 `--resume ~/models/r70_paper` 即可自动恢复轮次、Elo、Adam 状态与 K-Best 历史池。
+- **4-epoch 口径**：将 `--minibatch 16384 --epochs 1` 改为 `--minibatch 8192 --epochs 4`（满池时内存余量充足，低于 16 GiB）。
 
-本仓库不附带预训练权重：仓库里的每一份检查点都由本仓库的代码训练产出，代码与权重始终
-同属一个版本。请用上面的命令从零训练。
-
-### 外部评测
+### 实时绘制训练曲线
 
 ```bash
-# 单会话串行，禁止并发（会被限流到 ~12 秒/手）
-./build/perfecttexas slumbot --resume ckpt \
-  --hands 1500 --temp 0.5 --delay-ms 150 --seed 96001 --log /tmp/ext_s1.csv \
-  --preflop-fold-vs-3bet-pct 0.70 --river-bluff-pct 0.50 --river-bluff-max-ratio 0
+# 单次出图
+python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
+  --log ~/models/r70_paper_train.log -o ~/models/r70_paper/curve.png
 
-# 多段合并 → 全下 EV 调整后的均值 ± SE
-python3 tools/ext_report.py /tmp/ext_s1.csv /tmp/ext_s2.csv ...
-
-# 逐决策复盘：事后胜率、全下审计、弃牌前投入、摊牌分布
-./build/perfecttexas slumbot-analyze --csv /tmp/ext_s1.csv
-./build/perfecttexas allin-audit --csv /tmp/ext_s1.csv
-./build/perfecttexas commit-audit --csv /tmp/ext_s1.csv
+# 训练中每 120 秒自动刷新
+python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
+  --log ~/models/r70_paper_train.log -o ~/models/r70_paper/curve.png --watch 120
 ```
 
-### 内部诊断
+### 评测与诊断
 
 ```bash
-./build/perfecttexas eval  --resume ckpt --vs solid --hands 4000 --seed 90001 --temp 0.5
-./build/perfecttexas match --a ckpt --b ckpt_other --hands 4000 --seed 90001
-./build/perfecttexas bench-device --iters 12 --batch 512 --batch 1024 --batch 2048
-```
+# 内部锚点与模型对打
+./build/perfecttexas eval --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --resume ~/models/r70_paper --vs solid --hands 4000 --seed 90001
+./build/perfecttexas match --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --a ~/models/r70_paper --b ~/models/other --hands 4000 --seed 90001
 
-`--device` 只影响 PPO 更新：**自对局采样（rollout）与评估恒在 CPU**。小批量在 MPS 上常比 CPU 更慢，
-切换设备前先用 `bench-device` 实测。
+# 外部 Slumbot 评测（单会话串行，间隔 150ms）
+./build/perfecttexas slumbot --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --resume ~/models/r70_paper --hands 1500 --temp 0.5 --delay-ms 150 --seed 97001 \
+  --log /tmp/ext_s1.csv
+python3 tools/ext_report.py /tmp/ext_s1.csv
+
+# 设备吞吐基准
+./build/perfecttexas bench-device --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --iters 6 --batch 256 --batch 1024 --batch 2048
+```
 
 ---
 
-## 命令行参数参考
+## 核心命令行参数
 
-| 参数 | 默认 | 说明 |
+| 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--updates N` | 200 | 训练更新轮数 |
-| `--games N` | 512 | 每轮更新采样的手数 |
-| `--workers N` | 1 | 采样线程数 |
-| `--out DIR` | `ckpt` | 权重、优化器状态与日志目录 |
-| `--resume DIR` | — | 从检查点续训 |
-| `--seed N` | 20240518 | 全局随机种子 |
-| `--device auto\|cpu\|cuda\|mps` | auto | 只作用于 PPO 更新 |
-| `--hidden N` | 256 | 全连接隐层宽度（严格模式 1019） |
-| `--conv-w1/2/3 N` | 16 / 32 / 64 | 三条卷积宽度（严格模式 96 / 192 / 384） |
-| `--ah-net` | 关 | 启用论文严格模式（伪孪生网络 + paperStrict 强制项） |
-| `--shared-actor` | 关 | 两座位共享一套 actor 网络 |
-| `--lr F` | 1e-3 | Adam 学习率（论文 3e-4） |
-| `--clip F` | 0.2 | PPO 比值截断 ε |
-| `--trinal-clip F` | 0（关） | Trinal-Clip δ1；>0 启用，论文取 3 |
-| `--value-clip` | 关 | 价值目标按双方投入截断 |
-| `--entropy F` | 0.01 | 熵系数（论文 0） |
-| `--minibatch N` | CPU 128 / 设备 1024 | PPO 小批量（论文配置 512） |
-| `--epochs N` | 4 | 每轮更新的 PPO 迭代次数 |
-| `--gamma F` | 0.999 | 折扣因子 |
-| `--historical-prob F` | 0.30 | 对手为历史快照的概率 |
-| `--k-best K` | 8 | 按 Elo 取前 K 均匀采样 |
-| `--league-auto` | 关 | 全池两两循环更新 Elo（K=16、scale=400） |
-| `--eval-every N` | 10 | 每 N 轮更新跑一次内部评测 |
-| `--hands N` / `--delay-ms N` | 2000–4000 / 0 | 评测手数与每手间隔（外部建议 150 ms） |
+| `--ah-net` | 关 | 启用 AlphaHoldem 论文严格模式（8.6M 伪孪生，零手工特征） |
+| `--shared-actor` | 关 | 两座位共享 Actor（`--ah-net` 下同时共享 Critic） |
+| `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | 网络宽度（论文规模：`1019` 与 `96, 192, 384`） |
+| `--device auto\|cpu\|cuda\|mps` | auto | 训练计算设备 |
+| `--mps-rollout` / `--mps-rollout-fp16` | 关 | 在 GPU 上运行批量采样推理（FP32 / FP16） |
+| `--rollout-batch N` | 2048（开 `--mps-rollout` 时） | 流式活跃牌局池大小 |
+| `--mps-min-batch N` | 64 | 送 GPU 的最小 batch 阈值（尾段小 batch 回落 CPU） |
+| `--games N` / `--updates N` | 512 / 200 | 每轮采样手数 / 总更新轮数 |
+| `--workers N` / `--threads N` | 1 / 0 | 采样线程数 / LibTorch CPU 线程数 |
+| `--minibatch N` / `--epochs N` | 128 或 1024 / 4 | PPO 小批量大小 / 每轮更新迭代次数 |
+| `--lr F` / `--clip F` / `--entropy F` | 1e-3 / 0.2 / 0.01 | Adam 学习率、PPO 裁剪 ε、熵系数（论文：`3e-4` / `0.2` / `0`） |
+| `--trinal-clip F` / `--value-clip` | 0 / 关 | Trinal-Clip δ1（`3`）与双方投入筹码价值截断 |
+| `--gamma F` / `--gae-lambda F` | 0.999 / 0.95 | 折扣因子与 GAE λ |
+| `--historical-prob F` / `--k-best K` | 0.30 / 8 | 历史对手比例（严格模式强制 `1.0`）与 Elo 前 K |
+| `--league-auto` / `--league-rr-hands N` | 关 / 200 | 全池循环赛 Elo 更新及每对手数 |
+| `--eval-every N` / `--eval-games N` | 10 / 512 | 定期内部评估间隔与手数 |
+| `--save-every N` | 1 | 检查点保存间隔（`0` 为不落盘，用于基准测试） |
+| `--out DIR` / `--resume DIR` | `ckpt` / — | 检查点输出目录 / 续跑目录 |
 
 ---
 
 ## 目录结构
 
 ```
-src/hu.cpp             规则引擎、9 槽合法动作、5 档加注公式、历史编码
-src/features.cpp       牌面/动作张量，动作列号与槽号同源
-src/nn.cpp             伪孪生 Actor / 开天眼 Critic，严格模式前向路径
-src/rollout.cpp        自对局采样、K-Best/Elo 抽样、样本归属
-src/learner.cpp        Trinal-Clip PPO、价值截断、辅助损失守卫
-src/eval.cpp           内部锚点对局与统计
-src/slumbot.cpp        Slumbot 协议客户端、逐手日志、全下 EV 调整
-src/main.cpp           命令行入口、严格模式强制块、检查点探针、日志
-src/rivercfr.cpp       河牌子博弈求解（部署算子，默认关闭）
-src/turncfr.cpp        转牌子博弈求解（部署算子，默认关闭）
-src/blueprint*.cpp     离线 CFR 蓝图表训练/蒸馏/评测（默认关闭）
-include/texas/         公共头文件（hu / features / nn / ppo / rollout …）
-tools/                 外部评测 ext_report.py / ext_compare.py / ext_power.py，历史链条脚本
-tests/                 单测（规则、动作、网络、PPO、严格模式、检查点）
-docs/                  规则、账本、论文对齐表与执行计划
+include/texas/     核心头文件（hu, features, nn, ppo, rollout, learner, eval, slumbot）
+src/hu.cpp         ACPC 规则引擎、固定 9 槽合法动作、历史与合法掩码记录
+src/features.cpp   AlphaHoldem 6×4×13 牌张量与 24×4×9 动作张量编码
+src/nn.cpp         8.6M 伪孪生 Actor（9 输出头）与 Critic、forwardAh、纯内存克隆
+src/rollout.cpp    流式大 batch 采样、多快照 GPU 推理缓存（FP32/FP16）
+src/learner.cpp    Trinal-Clip PPO、紧凑 ahOnly 批次、延迟批量 Critic 评估
+src/eval.cpp       内部锚点评估与配对发牌对打
+src/slumbot.cpp    Slumbot 协议客户端、逐手 CSV 日志、全下 EV 调整
+src/main.cpp       CLI 入口、训练主循环、检查点与历史池持久化
+tools/             plot_train.py（实时绘图）、ext_report.py、ext_compare.py、ext_power.py
+tests/             全量单元测试（50,055 条断言）
+docs/              规则与技术文档
 ```
-
-文档入口：[RULES.md](docs/RULES.md)、[GOAL.md](docs/GOAL.md)、
-[ITERATION_LEDGER.md](docs/ITERATION_LEDGER.md)、
-[R70_PAPER_ALIGN_CHANGES.md](docs/R70_PAPER_ALIGN_CHANGES.md)、
-[R70_EXECUTION_PLAN.md](docs/R70_EXECUTION_PLAN.md)。
-
----
 
 **许可证**：[MIT](LICENSE) © 2026 esrrhs

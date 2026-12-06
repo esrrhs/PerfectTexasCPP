@@ -629,8 +629,8 @@ void testPaperStrict() {
         params += kv.value().numel();
         if (isAuxKey(kv.key())) ++auxParams;
     }
-    // 1,686,144 Conv + 6,915,954 FC = 8,602,098 ≈ 论文 8.6M（+0.02%）
-    CHECK(params == 8602098);
+    // 1,686,144 Conv + 6,915,962 FC = 8,602,106 ≈ 论文 8.6M（+0.02%，直接 9 输出头）
+    CHECK(params == 8602106);
     CHECK(auxParams == 0);
 
     // 旧 LSTM 路径必须仍注册辅助头（严格模式不得改动旧配方）
@@ -641,7 +641,7 @@ void testPaperStrict() {
     }
     CHECK(lstmAux > 0);
 
-    // ---- 2) 前向不读 388 维手工 node，也不读 rangeEq 组合级手工特征 ----
+    // ---- 2) 前向不读 388 维手工 node、16 维手工 actFeat，也不读 rangeEq ----
     // 扰动 head 让分数非零，否则「全零 logits」会让这个断言形同虚设。
     {
         torch::NoGradGuard ng;
@@ -655,18 +655,86 @@ void testPaperStrict() {
     torch::Tensor cardT = torch::rand({B, texas::kCardTensor});
     torch::Tensor actT = torch::rand({B, texas::kActTensor});
     torch::Tensor feat = torch::rand({L, texas::kActionInput});
+    torch::Tensor feat2 = torch::rand({L, texas::kActionInput}) * 13.0f - 5.0f;
     torch::Tensor samp = torch::tensor({0, 0, 1});
     torch::Tensor id = torch::tensor({1, 2, 3});
     torch::Tensor rq0 = torch::zeros({B});
     torch::Tensor rq1 = torch::ones({B});
     pa->eval();
     torch::Tensor l0 = pa->forward(node, seq, feat, samp, id, rq0, cardT, actT);
-    torch::Tensor l1 = pa->forward(node2, seq, feat, samp, id, rq1, cardT, actT);
+    torch::Tensor l1 = pa->forward(node2, seq, feat2, samp, id, rq1, cardT, actT);
     CHECK(torch::allclose(l0, l1, 1e-6, 1e-6));
+    // forwardAh 与 legacy forward 逐位一致
+    torch::Tensor lmask = torch::zeros({B, texas::kNumActions});
+    lmask[0][1] = 1.0f;
+    lmask[0][2] = 1.0f;
+    lmask[1][3] = 1.0f;
+    torch::Tensor lAh = pa->forwardAh(cardT, actT, lmask);
+    CHECK(torch::allclose(l0, lAh, 1e-6, 1e-6));
     // 前向必须真的依赖两条 ConvNet 的输入
     torch::Tensor cardT2 = torch::rand({B, texas::kCardTensor});
     torch::Tensor l2 = pa->forward(node, seq, feat, samp, id, rq0, cardT2, actT);
     CHECK(!torch::allclose(l0, l2, 1e-6, 1e-6));
+
+    // ---- 2b) 历史动作张量第 4 行记录完整合法掩码 + 固定槽位不左移 ----
+    {
+        texas::HUState st = rigged("As", "Ac", "Kh", "Qd");
+        texas::Rng rng(9911);
+        texas::LegalMove lm0[texas::kNumActions];
+        const int n0 = texas::legalMoves(st, lm0);
+        // 翻前 SB 面对大盲：fold(0), call(2), 5 档加注(3..7), allin(8) 均合法，check(1) 非法
+        uint16_t expectedMask0 = 0;
+        for (int i = 0; i < n0; ++i) expectedMask0 |= static_cast<uint16_t>(1u << lm0[i].slot);
+        // SB 执行 1x pot raise (slot 5)
+        texas::Move potRaise{};
+        for (int i = 0; i < n0; ++i) {
+            if (lm0[i].slot == texas::slotOfSize(2)) potRaise = lm0[i].mv;
+        }
+        texas::applyMove(st, potRaise, rng);
+        CHECK(st.histLen == 1);
+        CHECK(st.hist[0].legalMask == expectedMask0);
+        float cBuf[texas::kCardTensor];
+        float aBuf[texas::kActTensor];
+        float mBuf[texas::kActOptions];
+        texas::encodeAhTensors(st, cBuf, aBuf, mBuf);
+        // 历史通道 0 的第 4 行（row=3）必须包含当时全部合法槽位（不只 1 个）
+        int histLegalCnt = 0;
+        for (int col = 0; col < texas::kActOptions; ++col) {
+            const float v = aBuf[0 * 36 + 3 * 9 + col];
+            const bool exp = (expectedMask0 & static_cast<uint16_t>(1u << col)) != 0;
+            CHECK((v > 0.5f) == exp);
+            if (v > 0.5f) ++histLegalCnt;
+        }
+        CHECK(histLegalCnt == n0);
+        // 构造一个 0.5x 低于 minRaiseTo 的极端局面：pot=150, lastRaiseTo=500, lastRaiseSize=400
+        // 面对 500 需补 400 -> callTo=500, lo=900, 若手工设置 pot 偏小使 0.5*unit < 400
+        texas::HUState stShift = rigged("As", "Ac", "Kh", "Qd");
+        stShift.street = texas::ST_FLOP;
+        stShift.boardN = 3;
+        stShift.toAct = 0;
+        stShift.contrib[0] = 0;
+        stShift.contrib[1] = 100;
+        stShift.total[0] = 50;
+        stShift.total[1] = 150;
+        stShift.stack[0] = 19950;
+        stShift.stack[1] = 19850;
+        stShift.lastRaiseTo = 100;
+        stShift.lastRaiseSize = 300;  // lo = 400, callTo=100, unit=300 => 0.5x=250<lo, 0.75x=325<lo, 1.0x=400>=lo
+        texas::LegalMove lmS[texas::kNumActions];
+        const int nS = texas::legalMoves(stShift, lmS);
+        bool sawSlot3 = false, sawSlot4 = false, sawSlot5 = false;
+        for (int i = 0; i < nS; ++i) {
+            if (lmS[i].slot == texas::slotOfSize(0)) sawSlot3 = true;
+            if (lmS[i].slot == texas::slotOfSize(1)) sawSlot4 = true;
+            if (lmS[i].slot == texas::slotOfSize(2)) {
+                sawSlot5 = true;
+                CHECK(lmS[i].mv.to == 400);  // 1.0x 仍在 slot 5，绝不左移到 slot 3
+            }
+        }
+        CHECK(!sawSlot3);
+        CHECK(!sawSlot4);
+        CHECK(sawSlot5);
+    }
 
     // ---- 3) 每局只有一个主智能体座位进经验；critic 不吃开天眼 extra ----
     texas::nn::ModelConfig rmc;
@@ -711,6 +779,67 @@ void testPaperStrict() {
     for (const auto& v : tr[0]) for (float f : v.extra) if (f != 0.0f) extraZero = false;
     for (const auto& v : tr[1]) for (float f : v.extra) if (f != 0.0f) extraZero = false;
     CHECK(extraZero);
+
+    // ---- 4) 流式 ahNet 采样 + 延迟批量 critic + ahOnly buildBatch + Learner::update ----
+    {
+        texas::ModelSet sms;
+        sms.actor[0] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(rmc));
+        sms.actor[1] = sms.actor[0];
+        sms.critic[0] = texas::nn::Critic(std::make_shared<texas::nn::CriticImpl>(rmc));
+        sms.critic[1] = sms.critic[0];
+        {
+            torch::NoGradGuard ng;
+            sms.critic[0]->out->weight.normal_(0.0, 0.1);
+            sms.critic[0]->out->bias.fill_(0.05);
+        }
+        texas::RolloutConfig src;
+        src.games = 64;
+        src.seed = 92929;
+        src.paperStrict = true;
+        src.deferCritic = true;
+        src.rolloutBatch = 16;
+        src.oracleReward = false;
+        src.criticOracleExtra = false;
+        src.historicalProb = 0.0f;
+        src.ruleProb = 0.0f;
+        src.randomProb = 0.0f;
+        std::array<std::vector<texas::Transition>, 2> str;
+        texas::RolloutStats srs;
+        texas::collectRollout(sms, &pool, src, str, srs);
+        CHECK(srs.games == 64);
+        CHECK(!str[0].empty() && !str[1].empty());
+        // deferCritic=true 时 rollout 内不填 value（全 0）
+        for (const auto& t : str[0]) CHECK(t.value == 0.0f);
+        // 批量延迟评估后 value 非全零且全部有限
+        texas::evalCriticBatched(sms.critic[0], torch::Device(torch::kCPU), str[0], 32);
+        texas::evalCriticBatched(sms.critic[0], torch::Device(torch::kCPU), str[1], 32);
+        bool anyNonZeroVal = false;
+        for (const auto& t : str[0]) {
+            CHECK(std::isfinite(t.value));
+            if (std::abs(t.value) > 1e-6f) anyNonZeroVal = true;
+        }
+        CHECK(anyNonZeroVal);
+        texas::ppo::assignEpisodeReturns(str[0], 0.999f, 0.95f);
+        texas::ppo::assignEpisodeReturns(str[1], 0.999f, 0.95f);
+        std::vector<texas::Transition> merged = str[0];
+        merged.insert(merged.end(), str[1].begin(), str[1].end());
+        texas::BatchTensors mb;
+        texas::buildBatch(merged, mb, 1e-6f, /*ahOnly=*/true);
+        CHECK(!mb.node.defined());
+        CHECK(mb.cardT.defined() && mb.actT.defined() && mb.legalMask.defined());
+        texas::ppo::Config pc;
+        pc.lr = 3e-4f;
+        pc.trinalDelta1 = 3.0f;
+        pc.valueClip = true;
+        pc.entCoef = 0.0f;
+        pc.minibatch = 32;
+        pc.epochs = 2;
+        texas::Learner sl(sms.actor[0], sms.critic[0], pc, torch::Device(torch::kCPU));
+        texas::ppo::Stats sst = sl.update(mb);
+        CHECK(std::isfinite(sst.pgLoss));
+        CHECK(std::isfinite(sst.vLoss));
+        CHECK(std::isfinite(sst.kl));
+    }
 }
 
 // AlphaHoldem Trinal-Clip：正优势走标准 PPO 的 min（ratio 上界 1+ε）；

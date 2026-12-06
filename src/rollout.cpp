@@ -10,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <unordered_map>
 
 #include "texas/ppo.hpp"
 #include "texas/rivercfr.hpp"
@@ -19,15 +20,83 @@
 
 namespace texas {
 
-// 12-06 perf：rollout forward 的设备侧推理（见 rollout.hpp 的说明）。
-// 全局一把锁串行化 MPS 调用；牌局逻辑仍由各 worker 线程并行。
+// 12-06 perf：rollout forward 的设备侧推理缓存。
+// 按 CPU 侧 const nn::ActorImpl* 索引设备副本：既支持主策略（每轮更新后刷新），
+// 也支持 K-Best 历史快照（首次遇到时惰性克隆到设备并缓存，上限 32 个），
+// 修复旧版 2 槽全局指针误用 latest 替代历史快照的 bug；支持 FP16 推理加速 MPS。
 namespace {
 struct RolloutDevInfer {
     std::mutex mtx;
+    const nn::ActorImpl* latestCpu[2] = {nullptr, nullptr};
     const nn::ActorImpl* actor[2] = {nullptr, nullptr};
     const nn::CriticImpl* critic[2] = {nullptr, nullptr};
+    std::unordered_map<const nn::ActorImpl*, nn::Actor> ahCache;
     torch::Device dev{torch::kCPU};
+    bool fp16 = false;
 } gRolloutDevInfer;
+
+torch::Tensor forwardAhCached(const nn::Actor& cpuActor, const torch::Tensor& cardT,
+                              const torch::Tensor& actT, const torch::Tensor& maskT,
+                              int mpsMinBatch) {
+    const int64_t B = cardT.size(0);
+    if (gRolloutDevInfer.dev.type() == torch::kCPU || B < mpsMinBatch) {
+        return cpuActor->forwardAh(cardT, actT, maskT);
+    }
+    std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
+    if (gRolloutDevInfer.dev.type() == torch::kCPU) {
+        return cpuActor->forwardAh(cardT, actT, maskT);
+    }
+    const nn::ActorImpl* key = cpuActor.get();
+    auto it = gRolloutDevInfer.ahCache.find(key);
+    if (it == gRolloutDevInfer.ahCache.end()) {
+        if (gRolloutDevInfer.ahCache.size() >= 32) {
+            // 仅淘汰非 latest 的旧快照，控制显存/统一内存占用。
+            for (auto del = gRolloutDevInfer.ahCache.begin();
+                 del != gRolloutDevInfer.ahCache.end();) {
+                if (del->first != gRolloutDevInfer.latestCpu[0] &&
+                    del->first != gRolloutDevInfer.latestCpu[1]) {
+                    del = gRolloutDevInfer.ahCache.erase(del);
+                    break;
+                } else {
+                    ++del;
+                }
+            }
+        }
+        nn::Actor devActor = nn::cloneActor(cpuActor);
+        devActor->to(gRolloutDevInfer.dev,
+                     gRolloutDevInfer.fp16 ? torch::kFloat16 : torch::kFloat32);
+        devActor->eval();
+        it = gRolloutDevInfer.ahCache.emplace(key, std::move(devActor)).first;
+    }
+    const auto dtype = gRolloutDevInfer.fp16 ? torch::kFloat16 : torch::kFloat32;
+    torch::Tensor c = cardT.to(gRolloutDevInfer.dev, dtype);
+    torch::Tensor a = actT.to(gRolloutDevInfer.dev, dtype);
+    torch::Tensor m = maskT.to(gRolloutDevInfer.dev, torch::kFloat32);
+    return it->second->forwardAh(c, a, m).to(torch::kCPU, torch::kFloat32);
+}
+
+std::pair<int, float> sampleActionFromLegal(const float* logits, const LegalMove* lm, int n,
+                                            Rng& rng) {
+    float probs[kNumActions];
+    ppo::maskedSoftmax(logits, kNumActions, probs);
+    double sum = 0.0;
+    for (int i = 0; i < n; ++i) sum += probs[lm[i].slot];
+    if (!(sum > 0.0)) {
+        const int k = static_cast<int>(rng() % static_cast<size_t>(n));
+        return {lm[k].slot, -std::log(float(n))};
+    }
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    double r = u(rng) * sum;
+    for (int i = 0; i < n; ++i) {
+        const int slot = lm[i].slot;
+        const double p = probs[slot];
+        if (r < p || i + 1 == n) {
+            return {slot, std::log(std::max(1e-12f, float(p / sum)))};
+        }
+        r -= p;
+    }
+    return {lm[n - 1].slot, -std::log(float(n))};
+}
 }  // namespace
 
 void setRolloutDeviceInfer(const nn::Actor* a0, const nn::Actor* a1,
@@ -39,6 +108,65 @@ void setRolloutDeviceInfer(const nn::Actor* a0, const nn::Actor* a1,
     gRolloutDevInfer.critic[0] = c0 ? c0->get() : nullptr;
     gRolloutDevInfer.critic[1] = c1 ? c1->get() : nullptr;
     gRolloutDevInfer.dev = dev;
+    gRolloutDevInfer.fp16 = false;
+    gRolloutDevInfer.ahCache.clear();
+}
+
+void configureRolloutDeviceInfer(const nn::Actor* latest0, const nn::Actor* latest1,
+                                 const torch::Device& dev, bool fp16) {
+    std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
+    if (gRolloutDevInfer.dev != dev || gRolloutDevInfer.fp16 != fp16) {
+        gRolloutDevInfer.ahCache.clear();
+    }
+    gRolloutDevInfer.dev = dev;
+    gRolloutDevInfer.fp16 = (dev.type() != torch::kCPU) && fp16;
+    gRolloutDevInfer.latestCpu[0] = latest0 ? latest0->get() : nullptr;
+    gRolloutDevInfer.latestCpu[1] = latest1 ? latest1->get() : nullptr;
+    gRolloutDevInfer.actor[0] = nullptr;
+    gRolloutDevInfer.actor[1] = nullptr;
+    gRolloutDevInfer.critic[0] = nullptr;
+    gRolloutDevInfer.critic[1] = nullptr;
+    if (dev.type() == torch::kCPU) {
+        gRolloutDevInfer.ahCache.clear();
+        return;
+    }
+    const auto dtype = gRolloutDevInfer.fp16 ? torch::kFloat16 : torch::kFloat32;
+    auto syncOne = [&](const nn::Actor* cpuPtr) {
+        if (!cpuPtr) return;
+        const nn::ActorImpl* key = cpuPtr->get();
+        auto it = gRolloutDevInfer.ahCache.find(key);
+        if (it == gRolloutDevInfer.ahCache.end()) {
+            nn::Actor devActor = nn::cloneActor(*cpuPtr);
+            devActor->to(dev, dtype);
+            devActor->eval();
+            gRolloutDevInfer.ahCache.emplace(key, std::move(devActor));
+        } else {
+            torch::NoGradGuard ng;
+            auto dp = it->second->parameters();
+            auto sp = (*cpuPtr)->parameters();
+            for (size_t i = 0; i < dp.size() && i < sp.size(); ++i) {
+                dp[i].data().copy_(sp[i].data());
+            }
+            it->second->eval();
+        }
+    };
+    syncOne(latest0);
+    if (latest1 && latest1->get() != (latest0 ? latest0->get() : nullptr)) {
+        syncOne(latest1);
+    }
+}
+
+void clearRolloutDeviceCache() {
+    std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
+    gRolloutDevInfer.ahCache.clear();
+    gRolloutDevInfer.latestCpu[0] = nullptr;
+    gRolloutDevInfer.latestCpu[1] = nullptr;
+    gRolloutDevInfer.actor[0] = nullptr;
+    gRolloutDevInfer.actor[1] = nullptr;
+    gRolloutDevInfer.critic[0] = nullptr;
+    gRolloutDevInfer.critic[1] = nullptr;
+    gRolloutDevInfer.dev = torch::Device(torch::kCPU);
+    gRolloutDevInfer.fp16 = false;
 }
 
 inline bool rollDevReady(int seat) {
@@ -2700,6 +2828,230 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         forcedRole = ROLE_CFR;
     }
 
+    const bool useStreamingAh =
+        cfg.paperStrict && cfg.rolloutBatch > 0 && latest.actor[0]->config.ahNet &&
+        cfg.fixedDeals == nullptr && cfg.initialDeals == nullptr && !cfg.duplicateDeals &&
+        forcedSeat < 0 && cfg.fixedOpponent[0] == nullptr && cfg.fixedOpponent[1] == nullptr &&
+        !cfg.mixedFrozen && cfg.policyTemp == 1.0f && !cfg.policyGreedy;
+
+    if (useStreamingAh) {
+        const int M = std::min(N, cfg.rolloutBatch);
+        std::vector<GameCtx> sgs(static_cast<size_t>(M));
+        int nextGameId = 0;
+        int sRemaining = 0;
+
+        auto initSlot = [&](GameCtx& g, int gameIndex) {
+            g = GameCtx{};
+            g.index = gameIndex;
+            g.st = dealNewHand(rng);
+            int oppSeat = -1;
+            uint8_t oppRole = ROLE_LATEST;
+            int oppTier = 0;
+            int oppIdx = -1;
+            if (wHist > 0.0f && hasPool) {
+                oppRole = ROLE_SNAPSHOT;
+                if (cfg.kBest > 0 && !pool->bestIdx.empty()) {
+                    const std::vector<int>& bi = pool->bestIdx;
+                    const int pick = bi[static_cast<size_t>(rng() % bi.size())];
+                    const int nr = static_cast<int>(pool->recent.size());
+                    if (pick < nr) {
+                        oppTier = 0;
+                        oppIdx = pick;
+                    } else {
+                        oppTier = 1;
+                        oppIdx = pick - nr;
+                    }
+                } else {
+                    const bool wantArchive =
+                        !pool->archive.empty() &&
+                        (pool->recent.empty() || u(rng) < cfg.archiveProb);
+                    const std::vector<std::shared_ptr<Snapshot>>& v =
+                        wantArchive ? pool->archive : pool->recent;
+                    oppTier = wantArchive ? 1 : 0;
+                    oppIdx = static_cast<int>(rng() % v.size());
+                }
+                oppSeat = (cfg.learnerBBProb == 0.5f)
+                              ? static_cast<int>(rng() & 1u)
+                              : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
+            }
+            for (int seat = 0; seat < 2; ++seat) {
+                if (seat == oppSeat && oppRole != ROLE_LATEST) {
+                    g.role[seat] = oppRole;
+                    g.snapTier[seat] = static_cast<uint8_t>(oppTier);
+                    g.snapIdx[seat] = oppIdx;
+                } else {
+                    g.role[seat] = ROLE_LATEST;
+                    g.snapTier[seat] = 0;
+                    g.snapIdx[seat] = -1;
+                }
+            }
+            g.learnerSeat = (oppSeat >= 0 && oppRole != ROLE_LATEST)
+                                ? (1 - oppSeat)
+                                : static_cast<int>(rng() & 1u);
+            if (oppRole == ROLE_SNAPSHOT) {
+                if (oppTier == 1) ++stats.vsArchive;
+                else ++stats.vsRecent;
+            } else {
+                ++stats.vsLatest;
+            }
+            g.active = true;
+            ++sRemaining;
+        };
+
+        for (int i = 0; i < M; ++i) {
+            initSlot(sgs[static_cast<size_t>(i)], nextGameId++);
+        }
+
+        auto finishStreamGame = [&](GameCtx& g) {
+            const int p = g.learnerSeat;
+            if (p >= 0 && p <= 1 && g.lastIdx[p] >= 0) {
+                auto& t = out[static_cast<size_t>(p)][static_cast<size_t>(g.lastIdx[p])];
+                float rw = float(payoff(g.st, p)) * cfg.rewardScale;
+                if (cfg.rewardPower != 1.0f) {
+                    rw = std::copysign(std::pow(std::abs(rw), cfg.rewardPower), rw);
+                }
+                t.reward += rw;
+                t.terminal = true;
+            }
+            if (g.st.folded == 255) ++stats.showdowns;
+            {
+                const int w =
+                    (g.st.folded != 255) ? (1 - int(g.st.folded)) : showdownWinner(g.st);
+                if (w == 0) ++stats.sbWins;
+                else if (w == 1) ++stats.bbWins;
+                else ++stats.splits;
+            }
+            stats.sbScore += payoff(g.st, 0);
+            stats.bbScore += payoff(g.st, 1);
+            stats.games += 1;
+            g.active = false;
+            --sRemaining;
+            if (nextGameId < N) {
+                initSlot(g, nextGameId++);
+            }
+        };
+
+        // 预分配可复用输入缓冲，整批采样零逐步骤张量堆分配。
+        torch::Tensor cardBuf = torch::empty({M, kCardTensor}, torch::kFloat32);
+        torch::Tensor actBuf = torch::empty({M, kActTensor}, torch::kFloat32);
+        torch::Tensor maskBuf = torch::empty({M, kNumActions}, torch::kFloat32);
+        float* pCardBuf = cardBuf.data_ptr<float>();
+        float* pActBuf = actBuf.data_ptr<float>();
+        float* pMaskBuf = maskBuf.data_ptr<float>();
+
+        struct Group {
+            const nn::Actor* actor = nullptr;
+            std::vector<int> idx;
+        };
+        std::vector<Group> groups;
+        groups.reserve(16);
+
+        while (sRemaining > 0) {
+            groups.clear();
+            auto addToGroup = [&](const nn::Actor* aPtr, int slotIdx) {
+                for (auto& gr : groups) {
+                    if (gr.actor->get() == aPtr->get()) {
+                        gr.idx.push_back(slotIdx);
+                        return;
+                    }
+                }
+                groups.push_back(Group{aPtr, {}});
+                groups.back().idx.reserve(static_cast<size_t>(M));
+                groups.back().idx.push_back(slotIdx);
+            };
+
+            for (int i = 0; i < M; ++i) {
+                GameCtx& g = sgs[static_cast<size_t>(i)];
+                if (!g.active) continue;
+                const int seat = g.st.toAct;
+                const nn::Actor* aPtr = &latest.actor[seat];
+                if (g.role[seat] == ROLE_SNAPSHOT && pool != nullptr) {
+                    const Snapshot* snap = pool->at(int(g.snapTier[seat]), g.snapIdx[seat]);
+                    if (snap != nullptr) aPtr = &snap->actor[seat];
+                }
+                addToGroup(aPtr, i);
+            }
+
+            for (const auto& gr : groups) {
+                const int64_t B = static_cast<int64_t>(gr.idx.size());
+                if (B == 0) continue;
+                for (int64_t i = 0; i < B; ++i) {
+                    const GameCtx& g = sgs[static_cast<size_t>(gr.idx[static_cast<size_t>(i)])];
+                    encodeAhTensors(g.st, pCardBuf + i * kCardTensor, pActBuf + i * kActTensor,
+                                    pMaskBuf + i * kNumActions);
+                }
+                torch::Tensor cView = cardBuf.narrow(0, 0, B);
+                torch::Tensor aView = actBuf.narrow(0, 0, B);
+                torch::Tensor mView = maskBuf.narrow(0, 0, B);
+
+                torch::Tensor logits =
+                    forwardAhCached(*gr.actor, cView, aView, mView, cfg.mpsMinBatch);
+                const float* pLogits = logits.data_ptr<float>();
+
+                torch::Tensor values;
+                const float* pValues = nullptr;
+                if (!cfg.deferCritic && gr.actor->get() == latest.actor[0].get()) {
+                    // 非延迟模式下若调用方直接测 collectRollout，就按需补一次 critic 前向。
+                    values = latest.critic[0]->forwardAh(cView, aView).squeeze(-1);
+                    pValues = values.data_ptr<float>();
+                }
+
+                for (int64_t i = 0; i < B; ++i) {
+                    GameCtx& g = sgs[static_cast<size_t>(gr.idx[static_cast<size_t>(i)])];
+                    const int seat = g.st.toAct;
+                    LegalMove lm[kNumActions];
+                    const int n = legalMoves(g.st, lm);
+                    if (n <= 0) {
+                        finishStreamGame(g);
+                        continue;
+                    }
+                    const auto picked = sampleActionFromLegal(pLogits + i * kNumActions, lm, n, rng);
+                    const int slot = picked.first;
+                    const float logp = picked.second;
+                    Move played = lm[n - 1].mv;
+                    for (int k = 0; k < n; ++k) {
+                        if (lm[k].slot == slot) {
+                            played = lm[k].mv;
+                            break;
+                        }
+                    }
+
+                    if (seat == g.learnerSeat) {
+                        Transition t;
+                        std::memcpy(t.cardT.data(), pCardBuf + i * kCardTensor,
+                                    sizeof(float) * kCardTensor);
+                        std::memcpy(t.actT.data(), pActBuf + i * kActTensor,
+                                    sizeof(float) * kActTensor);
+                        uint16_t lmask = 0;
+                        for (int k = 0; k < n; ++k) {
+                            lmask |= static_cast<uint16_t>(1u << lm[k].slot);
+                        }
+                        t.legalMask = lmask;
+                        t.contribMe = float(g.st.total[seat]) / float(kStartingStack);
+                        t.contribOpp = float(g.st.total[1 - seat]) / float(kStartingStack);
+                        t.action = slot;
+                        t.logp = logp;
+                        t.gameId = g.index;
+                        if (pValues != nullptr) {
+                            const float v = pValues[i];
+                            t.value = std::isfinite(v) ? v : 0.0f;
+                        }
+                        const int index = static_cast<int>(out[static_cast<size_t>(seat)].size());
+                        out[static_cast<size_t>(seat)].push_back(std::move(t));
+                        g.lastIdx[seat] = index;
+                    }
+
+                    applyMove(g.st, played, rng);
+                    ++stats.decisions;
+                    if (played.kind == MK_ALLIN) ++stats.allinDecisions;
+                    if (played.kind == MK_FOLD) ++stats.folds;
+                    if (g.st.terminal()) finishStreamGame(g);
+                }
+            }
+        }
+        return;
+    }
+
     for (int i = 0; i < N; ++i) {
         GameCtx& g = gs[static_cast<size_t>(i)];
         g.index = i;
@@ -3037,13 +3389,16 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             LegalMove lm[kNumActions];
             const int n = legalMoves(g.st, lm);
             t.actions.resize(static_cast<size_t>(n));
+            uint16_t lmask = 0;
             for (int k = 0; k < n; ++k) {
                 ActionOption& a = t.actions[static_cast<size_t>(k)];
                 a.slot = lm[k].slot;
                 a.mv = lm[k].mv;
                 a.hi = lm[k].toHi;
+                lmask |= static_cast<uint16_t>(1u << lm[k].slot);
                 encodeActionFeature(g.st, lm[k], a.feat);
             }
+            t.legalMask = lmask;
             t.gameId = idx[static_cast<size_t>(i)];
             if (cfg.potAdvWeight > 0.0f) {
                 const float pr = float(g.st.pot()) / 1500.0f;
@@ -3085,7 +3440,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                      critic != nullptr, cardT, actT);
 
         torch::Tensor logits;
-        if (rollDevReady(seat)) {
+        const bool isLatestActor = (actor.get() == latest.actor[seat].get());
+        if (rollDevReady(seat) && isLatestActor) {
             std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
             logits = gRolloutDevInfer.actor[seat]
                          ->forward(rollToDev(nodeT), rollToDev(seqT), rollToDev(actFeatT),
@@ -3111,8 +3467,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         }
         torch::Tensor values;
         const float* pValues = nullptr;
-        if (critic) {
-            if (rollDevReady(seat) && gRolloutDevInfer.critic[seat] != nullptr) {
+        if (critic && !cfg.deferCritic) {
+            if (rollDevReady(seat) && isLatestActor && gRolloutDevInfer.critic[seat] != nullptr) {
                 std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
                 values = gRolloutDevInfer.critic[seat]
                              ->forward(rollToDev(nodeT), rollToDev(seqT), rollToDev(extraT),

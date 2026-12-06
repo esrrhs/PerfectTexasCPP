@@ -19,7 +19,7 @@ constexpr double kPaperFrac[5] = {0.5, 0.75, 1.0, 1.5, 2.0};
 
 // 无加注上限时一手牌的动作条数可能超过 kMaxHist。满了之后**左移**而不是
 // 直接丢弃：网络只看最近 12 步，丢掉最新的会让 LSTM 看到过期的历史。
-void pushHist(HUState& s, int seat, int kind, int to, int needBefore) {
+void pushHist(HUState& s, int seat, int kind, int to, int needBefore, uint16_t legalMask) {
     if (s.histLen >= kMaxHist) {
         std::memmove(&s.hist[0], &s.hist[1], sizeof(HistEntry) * (kMaxHist - 1));
         --s.histLen;
@@ -31,6 +31,19 @@ void pushHist(HUState& s, int seat, int kind, int to, int needBefore) {
     e.to = static_cast<int16_t>(to);
     e.potAfter = static_cast<int32_t>(s.pot());
     e.needBefore = static_cast<int16_t>(needBefore);
+    e.legalMask = legalMask;
+}
+
+uint16_t computeLegalMask(const HUState& s) {
+    LegalMove lm[kNumActions];
+    const int n = legalMoves(s, lm);
+    uint16_t mask = 0;
+    for (int i = 0; i < n; ++i) {
+        if (lm[i].slot >= 0 && lm[i].slot < kNumActions) {
+            mask |= static_cast<uint16_t>(1u << lm[i].slot);
+        }
+    }
+    return mask;
 }
 
 // 本街结束：发下一条街，或者直接跑到摊牌。
@@ -232,15 +245,26 @@ int legalMoves(const HUState& s, LegalMove* out) {
         (s.maxRaisesPerStreet == 0 || s.numRaises < s.maxRaisesPerStreet);
     const bool canRaise = raiseAllowed && !s.allin[o] && myStack > need;
     if (canRaise) {
-        // 5 个固定加注档（论文口径）。每档是**单点金额**（toHi == to）。
-        int tos[kMaxSizes];
-        const int m = paperRaiseTos(s, p, tos);
-        for (int i = 0; i < m; ++i) {
-            out[n].slot = slotOfSize(i);
-            out[n].mv.kind = MK_RAISE;
-            out[n].mv.to = static_cast<int16_t>(tos[i]);
-            out[n].toHi = tos[i];
-            ++n;
+        // 5 个固定加注档（论文口径）。每档是**单点金额**（toHi == to），
+        // 且槽位号严格固定为 slotOfSize(i)（3..7 恒对应 0.5/0.75/1/1.5/2 倍底池），
+        // 低档因低于 minRaiseTo 被跳过时绝不左移高档槽位，保证与动作张量列号恒一致。
+        const int lo = minRaiseTo(s, p);
+        const int hi = maxRaiseTo(s, p);
+        if (lo < hi) {
+            const double unit = double(s.pot()) + double(need);
+            int prevTo = -1;
+            for (int i = 0; i < kMaxSizes; ++i) {
+                const int to = callTo + static_cast<int>(std::llround(kPaperFrac[i] * unit));
+                if (to < lo) continue;
+                if (to >= hi) continue;
+                if (to == prevTo) continue;
+                out[n].slot = slotOfSize(i);
+                out[n].mv.kind = MK_RAISE;
+                out[n].mv.to = static_cast<int16_t>(to);
+                out[n].toHi = to;
+                prevTo = to;
+                ++n;
+            }
         }
         // 全下单独占一槽（to == toHi == maxRaiseTo）。
         if (maxTo > callTo) {
@@ -260,14 +284,15 @@ void applyMove(HUState& s, const Move& m, Rng& rng) {
     if (s.finished) return;
     const int p = s.toAct;
     const int o = 1 - p;
-    // R70：在改 contrib **之前**取跟注缺口。动作张量按
-    // (delta - need)/(pot + need) 把加注映射回 5 个固定档，缺了它档位会错位。
+    // R70：在改 contrib **之前**取跟注缺口与合法动作掩码。动作张量按
+    // (delta - need)/(pot + need) 把加注映射回 5 个固定档，并用 legalMask 填充历史通道第 4 行。
     const int needBefore = toCall(s, p);
+    const uint16_t legalMaskBefore = computeLegalMask(s);
 
     if (m.kind == MK_FOLD) {
         s.folded = static_cast<uint8_t>(p);
         s.finished = 1;
-        pushHist(s, p, MK_FOLD, s.contrib[p], needBefore);
+        pushHist(s, p, MK_FOLD, s.contrib[p], needBefore, legalMaskBefore);
         return;
     }
 
@@ -290,7 +315,7 @@ void applyMove(HUState& s, const Move& m, Rng& rng) {
     }
     if (s.stack[p] == 0) s.allin[p] = 1;
 
-    pushHist(s, p, m.kind, to, needBefore);
+    pushHist(s, p, m.kind, to, needBefore, legalMaskBefore);
 
     if (s.acted[0] && s.acted[1] && s.contrib[0] == s.contrib[1]) {
         closeStreet(s);

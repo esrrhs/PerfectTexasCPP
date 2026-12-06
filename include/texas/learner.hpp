@@ -38,12 +38,22 @@ struct BatchTensors {
     // 起始筹码单位）。
     torch::Tensor cardT;
     torch::Tensor actT;
+    torch::Tensor legalMask;   // [B, kNumActions] 1=合法 0=非法（ahNet 直接 9 槽掩码）
     torch::Tensor contribMe;   // [B] 行动者整手已投入 / kStartingStack（= −δ2）
     torch::Tensor contribOpp;  // [B] 对手整手已投入 / kStartingStack（= +δ3）
 };
 
 // 把若干条 transition 流拼成一批张量。isTerminal 的样本照常参与训练。
-void buildBatch(const std::vector<Transition>& tr, BatchTensors& batch, float advNormEps = 1e-6f);
+// ahOnly=true 时只分配 ahNet 需要的张量（cardT/actT/legalMask/actions/oldLogp/adv/ret/
+// oldValue/contribMe/contribOpp），省掉 ~60% RAM 与 H2D 带宽。
+void buildBatch(const std::vector<Transition>& tr, BatchTensors& batch, float advNormEps = 1e-6f,
+                bool ahOnly = false);
+
+// 延迟批量价值评估：rollout 跳过逐步骤 critic 前向后，用大 batch 在训练设备（MPS/CPU）
+// 上一次性算出所有 learner transition 的 t.value（供 GAE 使用）。
+void evalCriticBatched(const nn::Critic& critic, const torch::Device& device,
+                       std::vector<Transition>& tr, int64_t batchSize = 2048,
+                       bool fp16 = false);
 
 // 教师回放用的紧凑样本：只保留 actor 输入、合法动作和教师 Q。
 // 动作特征也存下来，蒸馏时不需要重新构造状态。
@@ -90,8 +100,8 @@ public:
     double updateCriticReplay(const std::deque<CriticSample>& samples, int epochs, int minibatch);
 
     void setLr(float lr);
-    void saveOptimizers(const std::string& dir) const;
-    void loadOptimizers(const std::string& dir);
+    void saveOptimizers(const std::string& dir, const std::string& suffix = "") const;
+    void loadOptimizers(const std::string& dir, const std::string& suffix = "");
 
     nn::Actor actor;
     nn::Critic critic;

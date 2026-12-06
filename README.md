@@ -8,288 +8,208 @@
 
 [**English**](README.md) | [**中文说明**](README_zh.md)
 
-**PerfectTexasCPP** is an end-to-end self-play reinforcement learning engine for
-**Heads-Up No-Limit Hold'em (200BB)**. Rules, features, networks, rollout collection,
-PPO updates and external evaluation are implemented natively in **pure C++17 + LibTorch** —
-zero Python in the core loop. The algorithm reproduces **AlphaHoldem (AAAI-22)**:
-Trinal-Clip PPO, pseudo-siamese networks and K-Best Self-Play, with the public
-**Slumbot** API as the external benchmark.
+**PerfectTexasCPP** is an end-to-end self-play reinforcement learning engine for **Heads-Up No-Limit Hold'em (200BB)** implemented natively in **pure C++17 + LibTorch** — zero Python in the training or inference loop. It implements **AlphaHoldem (AAAI-22)** (*High-Performance Artificial Intelligence for Heads-Up No-Limit Poker via End-to-End Reinforcement Learning*): end-to-end tensor state representation, an 8.6M-parameter pseudo-siamese network, Trinal-Clip PPO, and K-Best Self-Play, with full GPU acceleration (Apple MPS / CUDA), automatic checkpoint resumption, periodic anchor evaluation, and live training-curve plotting.
 
 ---
 
-### Lineage & Academic Heritage
-
-- **[AlphaHoldem](https://ojs.aaai.org/index.php/AAAI/article/view/20382)** (AAAI-22,
-  *Mastering Complex Card Game with a Human-like Approach*): the direct blueprint of this project.
-  Trinal-Clip PPO (`Ltcp` + `Ltcv`, δ1=3), two parameter-isolated ConvNets fused by FC layers,
-  K-Best Self-Play with Elo, and collecting samples from the main agent's seat only — all come
-  from this paper. The **paper-strict mode** triggered by `--ah-net` enforces these constraints
-  in code and cannot be overridden from the command line.
-- **ACPC rule set**: 50/100 blinds, 20,000 chips (200BB), no per-street raise cap, arbitrary
-  integer bet sizes, consistent with the Annual Computer Poker Competition.
-  See [docs/RULES.md](docs/RULES.md).
-- **Slumbot**: a mature public benchmark with exactly the same rules, used as the sole
-  external evaluation channel.
-
----
-
-## Architecture & Training Pipeline
+## Architecture & Pipeline
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 1. Game Engine & Features                                                      │
-│    HUState (POD, copyable / replayable) ──► card & history tensors ──► actions  │
+│ 1. ACPC HUNL Engine & Sparse Tensor Encoding (CPU)                           │
+│    HUState (POD) ──► Card Tensor [6×4×13] + Action Tensor [24×4×9]           │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 2. Multi-threaded Self-Play Rollout (CPU)                                     │
-│    learner seat + opponent seat; opponent drawn from the K-Best Elo league    │
+│ 2. Streaming Batched Self-Play Rollout (MPS/CUDA FP16 or FP32)               │
+│    Active game pool (M=4096) refilled on hand end; K-Best Elo snapshot cache │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 3. Terminal Settlement & Returns                                              │
-│    game reward: terminal net chips ──► γ-return (γ=0.999, λ=0.95)              │
+│ 3. Deferred Batched Critic Eval & Returns (MPS/CUDA)                         │
+│    Learner-seat samples only; terminal game reward ──► GAE (γ=0.999, λ=0.95) │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 4. Trinal-Clip PPO                                                            │
-│    Ltcp + Ltcv; δ1 relaxes the upper ratio bound for negative advantages;     │
-│    value targets clipped by both players' committed chips                     │
+│ 4. Trinal-Clip PPO Update (MPS/CUDA FP32)                                    │
+│    Ltcp (δ1=3 for Â<0) + Ltcv (value clipped by committed chips); entropy=0  │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ 5. League & Checkpointing                                                     │
-│    Elo-tagged snapshots, full-pool round-robin; atomic weights + Adam + meta  │
-└───────────────────────────────────┬──────────────────────────────────────────┘
-                                    ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ 6. Evaluation                                                                 │
-│    internal anchors (solid/rule/mix…); external Slumbot per-hand CSV           │
-│    ──► all-in EV adjustment                                                   │
+│ 5. K-Best League, Checkpointing & Monitoring                                 │
+│    Full-pool round-robin Elo (K=8) ──► weights/Adam/pool/meta.txt            │
+│    Periodic eval ──► metric_log.csv ──► tools/plot_train.py (curve.png)      │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1. Game Engine
+### 1. Game Rules & 9-Slot Action Space
 
-- Heads-up NLHE, blinds 50/100, 20,000 starting chips (200BB), reset every hand (Doyle's Game).
-- Fixed seats: 0 = small blind (button; acts first preflop, last postflop), 1 = big blind.
-- No raise cap on any street; legal bet sizes are arbitrary integers, only bounded by the
-  minimum raise and all-in.
-- The state is a plain POD (`HUState`): a whole hand can be copied, replayed and audited
-  decision by decision.
+- **Rules**: Heads-up NLHE, 50/100 blinds, 20,000 starting stack (200BB), reset every hand (Doyle's Game), no per-street raise cap (ACPC rules; see [docs/RULES.md](docs/RULES.md)).
+- **Action space (`nb = 9`)**:
 
-### 2. Action Space (9 slots)
-
-| Slot | Meaning |
-|---|---|
-| 0 | Fold |
-| 1 | Check (legal only when need == 0) |
-| 2 | Call (need > 0) |
-| 3–7 | Five bet-size tiers |
-| 8 | All-in |
-
-Raise amounts come from **five fixed formulas**, not from interval bands:
-
-```
-raiseTo = callTo + round(f × (pot + need))      f ∈ {0.5, 0.75, 1, 1.5, 2}
-callTo  = contrib[p] + need
-```
-
-Tiers below `minRaiseTo` are skipped; amounts at or above `maxRaiseTo` are handed to the all-in
-slot. Action-tensor columns and slot indices share the same source: `actOptionOf` maps back via
-`ratio = (delta − needBefore) / (potBefore + needBefore)`, with
-`kActOptions == kNumActions == 9` enforced by `static_assert`. History entries carry
-`needBefore` so encoding and action generation always use the same denominator.
-
-### 3. Network (8.6M pseudo-siamese)
-
-| Part | Parameters | Description |
+| Slot | Action | Rule |
 |---|---|---|
-| ConvNet ×2 | 1,686,144 | Two parallel conv stacks (w1=96 / w2=192 / w3=384) with isolated parameters, consuming card and action-history tensors |
-| FC fusion | 6,915,954 | Concatenated Conv outputs → 1019 hidden → policy head |
-| **Actor** | **8,602,098** | In strict mode every parameter participates in forward and gradient; no auxiliary heads, no residual branches |
-| Critic | 7,655,447 | Consumes an extra 108-dim perfect-information vector during training; unused at deployment |
+| `0` | Fold | Legal when `need > 0` |
+| `1` | Check | Legal when `need == 0` |
+| `2` | Call | Legal when `need > 0` |
+| `3–7` | Five fixed pot-fraction raises | `raiseTo = callTo + round(f × (pot + need))`, `f ∈ {0.5, 0.75, 1.0, 1.5, 2.0}` |
+| `8` | All-in | `maxRaiseTo` |
 
-In strict mode the actor **does not concatenate the 388-dim handcrafted `node` features** — it reads
-only the two ConvNet outputs plus action features. The ten auxiliary Linear layers
-(aux / opp / rng) are not registered and never participate in forward. The legacy LSTM path
-(`!ahNet`) is retained for historical checkpoints and ablations.
+Raise slots `3–7` are strictly fixed to their respective fractions (skipped lower fractions never shift higher slots) and map 1-to-1 to columns `0–8` of the action tensor (`kActOptions == kNumActions == 9`).
 
-### 4. Self-Play Rollout & League
+### 2. State Representation & 8.6M Pseudo-Siamese Network
 
-Each hand randomly assigns the learner seat; the other seat is drawn from the opponent pool.
-Historical snapshots carry Elo ratings updated by full-pool round-robin (K=16, scale=400),
-and the **top K=8** are sampled uniformly each hand. Paper-strict mode forces
-`historicalProb=1.0`, so the training pool contains only the current policy and historical
-snapshots (scripted/rule/random bots exist solely as evaluation anchors). Only transitions from
-the learner seat enter the experience buffer; opponent-seat samples are discarded to avoid
-off-policy contamination.
+- **Card tensor (`6 × 4 × 13`)**: hole cards, flop, turn, river, all public cards, all hole + public cards.
+- **Action tensor (`24 × 4 × 9`)**: 4 streets × last 6 actions per street; 4 rows per channel = `[SB action, BB action, sum, legal action mask]`, including the full historical legal mask at each past decision point.
+- **Strictly end-to-end (`--ah-net`)**: zero handcrafted features (`node`, `actFeat`, `rangeEq`, and `extra` are all excluded).
 
-### 5. Trinal-Clip PPO
+| Component | Structure | Parameters |
+|---|---|---:|
+| Card ConvNet | `Conv2d`: `6 → 96 → 192 → 384` (k=3, stride 1/2/2) | 835,296 |
+| Action ConvNet | `Conv2d`: `24 → 96 → 192 → 384` (k=3, stride 1/2/2) | 850,848 |
+| FC Fusion & Policy Head | `2688 → 1019 → 1019 → 1019 → 2038 → 9` | 6,915,962 |
+| **Actor Total** | Direct 9-logit masked policy | **8,602,106** |
+| **Shared Critic** | Isolated ConvNets + `2688 → 1019×4 → 1` | **7,545,395** |
 
-- **Reward**: only terminal net chips converted to a γ-return — no oracle, no shaping
-  (paper line 75: *"the only force to drive the model to learn is the game reward"*;
-  strict mode sets `oracle=0`).
-- **Loss**: only `Ltcp + Ltcv`. δ1=3 relaxes the upper ratio bound from 1+ε to δ1 for
-  negative-advantage samples; value targets are clipped by both players' committed chips,
-  `clamp(R, −cme, +copp)`.
-- **Hyperparameters**: Adam 3e-4, clip 0.2, entropy 0, minibatch 512, epochs 4,
-  γ=0.999, λ=0.95.
+### 3. Trinal-Clip PPO & K-Best Self-Play
 
-### 6. Checkpointing & Resumption
+- **Reward**: terminal game payoff only (`oracle = 0`), converted to γ-returns with GAE (`γ = 0.999`, `λ = 0.95`).
+- **Policy loss (`L_tcp`)**: standard PPO `min(r·Â, clip(r, 1−ε, 1+ε)·Â)` for `Â ≥ 0`; for `Â < 0`, upper ratio bound is relaxed to `δ1 = 3` (`max(surr, clip(r, 1−ε, δ1)·Â)`), matching Eq. (3) of AlphaHoldem.
+- **Value loss (`L_tcv`)**: return targets clipped to `[−contribMe, +contribOpp]` (committed chips of each player at decision time).
+- **Single-agent K-Best Self-Play**: only the learner seat's transitions enter PPO; opponents are drawn uniformly from the top **K = 8** historical snapshots ranked by full-pool round-robin Elo (`K = 16`, `scale = 400`).
 
-`meta.txt` records the `action_space` version; loading validates it and explicitly rejects
-legacy 19-slot checkpoints (the error contains "action space incompatible"). Weights, Adam
-first/second moments, update counters and league snapshots are persisted atomically.
-`--resume DIR` requires the same network arguments as the original run.
+### 4. GPU Acceleration & Measured Throughput
 
-### 7. Evaluation
+On **Apple M1 Pro (10-core CPU, 32 GiB RAM, 16-core GPU)** under a half-system resource cap (**≤ 5 CPU cores, ≤ 16 GiB RAM**), running the full 8.6M network with `54,000` hands/update:
 
-- **Internal anchors**: `rule / random / pro / search / solid / mix`, used only to detect
-  mechanical collapse.
-- **External**: the public Slumbot API. Per-hand CSVs are processed by `tools/ext_report.py`
-  for **all-in EV adjustment**, yielding mean ± SE; two-sided comparisons use
-  `tools/ext_compare.py` and sample-size planning uses `tools/ext_power.py`.
-- **Throughput**: 3.1 s/hand on a single serial session (`--delay-ms 150`);
-  1,500 hands ≈ 78 min.
+| Configuration | Throughput (hands/s) | Samples/s | CPU Cores | Peak Memory |
+|---|---:|---:|---:|---:|
+| Empty pool, `mb=16384`, `epochs=1`, MPS FP16 rollout | **1,464 h/s** | 3,020 samp/s | 0.11 | 8.55 GiB |
+| Empty pool, `mb=16384`, `epochs=4`, MPS FP16 rollout | **515 h/s** | 1,074 samp/s | 0.06 | 9.87 GiB |
+| Populated K=8 pool + per-update checkpoint (`epochs=1`) | **945 h/s** | 1,938 samp/s | 0.43 | 15.20 GiB |
+| Populated K=8 pool + per-update checkpoint (`epochs=4`) | **405 h/s** | 826 samp/s | 0.25 | 16.00 GiB |
+
+### 5. Checkpointing, Resumption, Evaluation & Plotting
+
+- **Resumption (`--resume DIR`)**: saves `actor0/1.pt`, `critic0/1.pt`, `actor_opt.pt`, `critic_opt.pt`, `meta.txt` (`action_space=9`, `update`, `elo`), and `<out>/pool/` (all snapshots + `pool.csv`). Resuming automatically restores update count, Elo, optimizer state, and the K-Best opponent pool.
+- **Periodic evaluation (`--eval-every N`)**: evaluates against internal anchors (`rule`, `random`, `solid`, `self`), runs full-pool round-robin Elo, and appends rows to `<out>/metric_log.csv`.
+- **Live plotting**: `tools/plot_train.py` reads `<out>/metric_log.csv` and the training log to render a 4-panel dashboard (internal anchors, PPO loss, entropy/KL, and `hands/s` throughput with ETA).
 
 ---
 
 ## Build & Test
 
-Requirements: a C++17 compiler, CMake ≥3.16, LibTorch 2.5.1 (CPU build is sufficient), CURL.
+Requirements: C++17 compiler, CMake ≥ 3.16, LibTorch 2.5.1, libcurl.
 
 ```bash
-# LibTorch (macOS arm64 shown; use the matching official package for other platforms)
+# Install LibTorch (macOS arm64 example; use the matching official package on Linux/CUDA)
 curl -L -o /tmp/libtorch.zip \
   https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.5.1.zip
 unzip -q /tmp/libtorch.zip -d ~
 
 cmake -S . -B build -DCMAKE_PREFIX_PATH=$HOME/libtorch -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
+cmake --build build -j5
 ctest --test-dir build --output-on-failure
 ```
 
-The test suite covers rule legality, the 9-slot action space and the five raise formulas,
-action-tensor/slot alignment, network forward & backward passes, GAE / Trinal-Clip numerics,
-`paperStrict` single-seat sampling, checkpoint serialization and legacy action-space rejection.
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs a full build plus the same
-test suite on both Ubuntu and macOS.
+Unit tests (`build/perfecttexas_tests`, 50,055 assertions) verify ACPC rules, fixed 9-slot raise generation, action-tensor/slot alignment, historical legal masks, end-to-end 8.6M network forward/backward, Trinal-Clip PPO, streaming rollout, deferred critic evaluation, and checkpoint validation.
 
 ---
 
-## Training Guide
+## Usage
+
+### Train (AlphaHoldem Paper-Strict Mode + GPU Acceleration)
 
 ```bash
-# Paper-strict mode (--ah-net enables paperStrict: game reward only,
-# Ltcp+Ltcv only, one learner seat per hand)
-./build/perfecttexas train --ah-net --shared-actor --hidden 1019 \
-  --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --games 54000 --updates 50000 --workers 6 \
-  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 --minibatch 512 \
-  --k-best 8 --historical-prob 1.0 --league-auto --out ckpt
-
-# Resume: keep the network arguments identical to the original run
-./build/perfecttexas train ... --resume ckpt
-
-# Fast smoke test (legacy LSTM path)
-./build/perfecttexas train --games 50 --updates 1 --workers 2 --out ckpt_smoke
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
+  --ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 \
+  --gamma 0.999 --gae-lambda 0.95 \
+  --device mps --mps-rollout --mps-rollout-fp16 \
+  --workers 1 --threads 1 --rollout-batch 4096 \
+  --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
+  --historical-prob 1.0 --k-best 8 --league-auto \
+  --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
+  --out ~/models/r70_paper
 ```
 
-Every update prints loss / entropy / KL / return. `policy-stats` reports the self-play action
-distribution (preflop open, BB response, flop betting frequency) to detect policy collapse
-into a single action.
+- **Resume**: add `--resume ~/models/r70_paper` (update offset, Elo, optimizer state, and K-Best pool are restored automatically).
+- **4-epoch mode**: change `--minibatch 8192 --epochs 4` (keeps peak memory well under 16 GiB with a full K=8 pool).
 
-No pretrained weights are bundled: every checkpoint in this repository is produced by the code in
-this repository, so code and weights always stay on the same version. Train from scratch with the
-command above.
-
-### External Evaluation
+### Live Training Curve Plotting
 
 ```bash
-# One serial session only — concurrency throttles the API to ~12 s/hand
-./build/perfecttexas slumbot --resume ckpt \
-  --hands 1500 --temp 0.5 --delay-ms 150 --seed 96001 --log /tmp/ext_s1.csv \
-  --preflop-fold-vs-3bet-pct 0.70 --river-bluff-pct 0.50 --river-bluff-max-ratio 0
+# One-shot plot
+python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
+  --log ~/models/r70_paper_train.log -o ~/models/r70_paper/curve.png
 
-# Merge segments → all-in EV adjusted mean ± SE
-python3 tools/ext_report.py /tmp/ext_s1.csv /tmp/ext_s2.csv ...
-
-# Per-decision review: posterior equity, all-in audit, sunk-cost audit, showdown breakdown
-./build/perfecttexas slumbot-analyze --csv /tmp/ext_s1.csv
-./build/perfecttexas allin-audit --csv /tmp/ext_s1.csv
-./build/perfecttexas commit-audit --csv /tmp/ext_s1.csv
+# Watch mode (redraws every 120s)
+python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
+  --log ~/models/r70_paper_train.log -o ~/models/r70_paper/curve.png --watch 120
 ```
 
-### Internal Diagnostics
+### Evaluation & Diagnostics
 
 ```bash
-./build/perfecttexas eval  --resume ckpt --vs solid --hands 4000 --seed 90001 --temp 0.5
-./build/perfecttexas match --a ckpt --b ckpt_other --hands 4000 --seed 90001
-./build/perfecttexas bench-device --iters 12 --batch 512 --batch 1024 --batch 2048
-```
+# Internal anchors & head-to-head match
+./build/perfecttexas eval --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --resume ~/models/r70_paper --vs solid --hands 4000 --seed 90001
+./build/perfecttexas match --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --a ~/models/r70_paper --b ~/models/other --hands 4000 --seed 90001
 
-`--device` affects **PPO updates only**: rollout and evaluation always run on CPU. Small batches
-are often slower on MPS than on CPU — measure with `bench-device` before switching devices.
+# External evaluation against Slumbot (serial session, 150 ms delay)
+./build/perfecttexas slumbot --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --resume ~/models/r70_paper --hands 1500 --temp 0.5 --delay-ms 150 --seed 97001 \
+  --log /tmp/ext_s1.csv
+python3 tools/ext_report.py /tmp/ext_s1.csv
+
+# Device throughput benchmark
+./build/perfecttexas bench-device --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
+  --iters 6 --batch 256 --batch 1024 --batch 2048
+```
 
 ---
 
-## Command Line Arguments Reference
+## Key CLI Arguments
 
-| Parameter | Default | Description |
+| Argument | Default | Description |
 |---|---|---|
-| `--updates N` | 200 | Number of training updates |
-| `--games N` | 512 | Hands sampled per update |
-| `--workers N` | 1 | Rollout threads |
-| `--out DIR` | `ckpt` | Directory for weights, optimizer state and logs |
-| `--resume DIR` | — | Resume from a checkpoint |
-| `--seed N` | 20240518 | Global PRNG seed |
-| `--device auto\|cpu\|cuda\|mps` | auto | Affects PPO updates only |
-| `--hidden N` | 256 | FC hidden width (1019 in strict mode) |
-| `--conv-w1/2/3 N` | 16 / 32 / 64 | Conv widths (96 / 192 / 384 in strict mode) |
-| `--ah-net` | off | Enable paper-strict mode (pseudo-siamese + enforced constraints) |
-| `--shared-actor` | off | Share one actor across both seats |
-| `--lr F` | 1e-3 | Adam learning rate (paper: 3e-4) |
-| `--clip F` | 0.2 | PPO ratio clipping ε |
-| `--trinal-clip F` | 0 (off) | Trinal-Clip δ1; >0 enables, paper uses 3 |
-| `--value-clip` | off | Clip value targets by committed chips |
-| `--entropy F` | 0.01 | Entropy coefficient (paper: 0) |
-| `--minibatch N` | CPU 128 / device 1024 | PPO mini-batch (paper config: 512) |
-| `--epochs N` | 4 | PPO epochs per update |
-| `--gamma F` | 0.999 | Discount factor |
-| `--historical-prob F` | 0.30 | Probability of a historical-snapshot opponent |
-| `--k-best K` | 8 | Sample uniformly from Elo top-K |
-| `--league-auto` | off | Full-pool round-robin Elo updates (K=16, scale=400) |
-| `--eval-every N` | 10 | Run internal evaluation every N updates |
-| `--hands N` / `--delay-ms N` | 2000–4000 / 0 | Evaluation hands and per-hand delay (150 ms recommended externally) |
+| `--ah-net` | off | Enable AlphaHoldem paper-strict mode (8.6M pseudo-siamese, zero handcrafted features) |
+| `--shared-actor` | off | Share Actor (and Critic in `--ah-net` mode) across both seats |
+| `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | Network widths (paper scale: `1019` and `96, 192, 384`) |
+| `--device auto\|cpu\|cuda\|mps` | auto | Training device |
+| `--mps-rollout` / `--mps-rollout-fp16` | off | Run batched rollout inference on GPU (FP32 / FP16) |
+| `--rollout-batch N` | 2048 (with `--mps-rollout`) | Streaming active game pool size per worker |
+| `--mps-min-batch N` | 64 | Minimum batch size dispatched to GPU (smaller tails run on CPU) |
+| `--games N` / `--updates N` | 512 / 200 | Hands per update / total updates |
+| `--workers N` / `--threads N` | 1 / 0 | Rollout worker threads / LibTorch CPU threads |
+| `--minibatch N` / `--epochs N` | 128 or 1024 / 4 | PPO mini-batch size / epochs per update |
+| `--lr F` / `--clip F` / `--entropy F` | 1e-3 / 0.2 / 0.01 | Adam LR, PPO clip ε, entropy coef (paper: `3e-4`, `0.2`, `0`) |
+| `--trinal-clip F` / `--value-clip` | 0 / off | Trinal-Clip δ1 (`3`) and committed-chip value target clipping |
+| `--gamma F` / `--gae-lambda F` | 0.999 / 0.95 | Discount factor and GAE λ |
+| `--historical-prob F` / `--k-best K` | 0.30 / 8 | Historical opponent probability (`1.0` in strict mode) and Elo top-K |
+| `--league-auto` / `--league-rr-hands N` | off / 200 | Full-pool round-robin Elo updates and hands per pair |
+| `--eval-every N` / `--eval-games N` | 10 / 512 | Periodic internal evaluation interval and hands |
+| `--save-every N` | 1 | Checkpoint save interval (`0` disables saving for benchmarks) |
+| `--out DIR` / `--resume DIR` | `ckpt` / — | Checkpoint output directory / resume directory |
 
 ---
 
 ## Directory Structure
 
 ```
-src/hu.cpp             Rules, 9-slot legal moves, five raise formulas, history encoding
-src/features.cpp       Card/action tensors; action columns aligned with slot indices
-src/nn.cpp             Pseudo-siamese Actor / omniscient Critic, strict-mode forward path
-src/rollout.cpp        Self-play sampling, K-Best/Elo opponent selection, sample ownership
-src/learner.cpp        Trinal-Clip PPO, value clipping, auxiliary-loss guards
-src/eval.cpp           Internal anchor matches and statistics
-src/slumbot.cpp        Slumbot protocol client, per-hand logs, all-in EV adjustment
-src/main.cpp           CLI, strict-mode enforcement, checkpoint probe, logging
-src/rivercfr.cpp       River subgame solver (deployment operator, off by default)
-src/turncfr.cpp        Turn subgame solver (deployment operator, off by default)
-src/blueprint*.cpp     Offline CFR blueprint training / distillation / evaluation (off by default)
-include/texas/         Public headers (hu / features / nn / ppo / rollout …)
-tools/                 External eval: ext_report.py / ext_compare.py / ext_power.py; chain scripts
-tests/                 Unit tests (rules, actions, networks, PPO, strict mode, checkpoints)
-docs/                  Rules, ledger, paper-alignment table and execution plan
+include/texas/     Public headers (hu, features, nn, ppo, rollout, learner, eval, slumbot)
+src/hu.cpp         ACPC HUNL rules, fixed 9-slot legal moves, history + legal mask tracking
+src/features.cpp   AlphaHoldem 6×4×13 card tensor & 24×4×9 action tensor encoding
+src/nn.cpp         8.6M pseudo-siamese Actor (9-output) & Critic, forwardAh, in-memory clone
+src/rollout.cpp    Streaming batched rollout, multi-snapshot GPU inference cache (FP32/FP16)
+src/learner.cpp    Trinal-Clip PPO, compact ahOnly batches, deferred batched Critic eval
+src/eval.cpp       Internal anchor evaluation & duplicate head-to-head matches
+src/slumbot.cpp    Slumbot HTTP client, per-hand CSV logger, all-in EV adjustment
+src/main.cpp       CLI entry point, training loop, checkpoint/pool persistence
+tools/             plot_train.py (live monitor), ext_report.py, ext_compare.py, ext_power.py
+tests/             Unit test suite (50,055 assertions)
+docs/              Rules and technical references
 ```
-
-Documentation: [RULES.md](docs/RULES.md), [GOAL.md](docs/GOAL.md),
-[ITERATION_LEDGER.md](docs/ITERATION_LEDGER.md),
-[R70_PAPER_ALIGN_CHANGES.md](docs/R70_PAPER_ALIGN_CHANGES.md),
-[R70_EXECUTION_PLAN.md](docs/R70_EXECUTION_PLAN.md).
-
----
 
 **License**: [MIT](LICENSE) © 2026 esrrhs

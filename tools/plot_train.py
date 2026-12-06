@@ -36,6 +36,7 @@ UPDATE_RE = re.compile(
     r"\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)"
     r"\s+([-+0-9.eE]+)\s*\|"
 )
+HS_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s+h/s\b")
 
 
 def read_metric(path):
@@ -63,17 +64,19 @@ def read_log(path):
             if not m:
                 continue
             g = m.groups()
-            rows.append(
-                {
-                    "update": float(g[0]),
-                    "games": float(g[1]),
-                    "pgLoss": float(g[6]),
-                    "vLoss": float(g[7]),
-                    "entropy": float(g[8]),
-                    "kl": float(g[9]),
-                    "upd_s": float(g[10]),
-                }
-            )
+            row = {
+                "update": float(g[0]),
+                "games": float(g[1]),
+                "pgLoss": float(g[6]),
+                "vLoss": float(g[7]),
+                "entropy": float(g[8]),
+                "kl": float(g[9]),
+                "upd_s": float(g[10]),
+            }
+            mh = HS_RE.search(line)
+            if mh:
+                row["hands_s"] = float(mh.group(1))
+            rows.append(row)
     return rows
 
 
@@ -90,12 +93,15 @@ def render(csv_path, log_path, out_path):
 
     # 1) 内部锚点（筹码/手）
     ax = axes[0][0]
-    for key, label, color in [
-        ("h2h", "h2h vs best", "tab:blue"),
+    has_h2h = any(abs(r.get("h2h", 0.0)) > 1e-9 for r in met)
+    anchor_specs = [
         ("rule", "rule", "tab:green"),
         ("random", "random", "tab:gray"),
         ("solid", "solid", "tab:orange"),
-    ]:
+    ]
+    if has_h2h:
+        anchor_specs.insert(0, ("h2h", "h2h vs best", "tab:blue"))
+    for key, label, color in anchor_specs:
         xs, ys = _series(met, key)
         if xs:
             ax.plot(xs, ys, marker="o", ms=3, lw=1.4, label=label, color=color)
@@ -144,22 +150,33 @@ def render(csv_path, log_path, out_path):
     ax.set_xlabel("update")
     ax.grid(alpha=0.25)
 
-    # 4) 吞吐
+    # 4) 吞吐（优先画 hands/s，旧日志回落 upd/s）
     ax = axes[1][1]
-    xs, ys = _series(log, "upd_s")
-    if xs:
-        ax.plot(xs, ys, marker="o", ms=3, lw=1.4, color="tab:blue")
-        if len(ys) >= 3:
-            avg = sum(ys) / len(ys)
+    xh, yh = _series(log, "hands_s")
+    if xh:
+        ax.plot(xh, yh, marker="o", ms=3, lw=1.4, color="tab:blue")
+        if len(yh) >= 2:
+            avg = sum(yh) / len(yh)
+            eta_days = 2.7e9 / avg / 86400.0 if avg > 0 else 0.0
             ax.axhline(avg, color="tab:orange", lw=0.9, ls="--",
-                       label=f"mean {avg:.3f} upd/s (≈{60/avg:.1f} min/update)")
+                       label=f"mean {avg:.0f} h/s (2.7B ETA ≈ {eta_days:.1f}d)")
             ax.legend(fontsize=8)
+        ax.set_ylabel("hands / s")
     else:
-        ax.text(0.5, 0.5, "no throughput yet", ha="center", va="center",
-                transform=ax.transAxes, fontsize=10, color="0.4")
+        xs, ys = _series(log, "upd_s")
+        if xs:
+            ax.plot(xs, ys, marker="o", ms=3, lw=1.4, color="tab:blue")
+            if len(ys) >= 3:
+                avg = sum(ys) / len(ys)
+                ax.axhline(avg, color="tab:orange", lw=0.9, ls="--",
+                           label=f"mean {avg:.3f} upd/s (≈{60/avg:.1f} min/update)")
+                ax.legend(fontsize=8)
+        else:
+            ax.text(0.5, 0.5, "no throughput yet", ha="center", va="center",
+                    transform=ax.transAxes, fontsize=10, color="0.4")
+        ax.set_ylabel("updates / s")
     ax.set_title("Throughput")
     ax.set_xlabel("update")
-    ax.set_ylabel("updates / s")
     ax.grid(alpha=0.25)
 
     fig.tight_layout(rect=(0, 0, 1, 0.96))

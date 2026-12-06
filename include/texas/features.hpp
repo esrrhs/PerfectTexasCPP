@@ -66,6 +66,11 @@ struct Obs {
     float equityPerfect = 0.0f;  // 开天眼胜率，稠密奖励与统计复用
 };
 
+// 仅编码 AlphaHoldem 稀疏张量（6×4×13 牌张量 + 24×4×9 动作张量，以及可选的 9 维合法掩码）。
+// 论文严格模式（--ah-net）专用快速路径：跳过 handStrength / computeOuts / 388 维手工特征。
+void encodeAhTensors(const HUState& s, float* cardOut, float* actOut,
+                     float* legalMaskOut = nullptr);
+
 // 编码当前行动者的观测（node / extra / seq）。eqActing 是"开天眼"胜率，
 // 由调用方传入以便复用（底池不变时胜率不变，一条街只算一次）。
 void encodeObservation(const HUState& s, Obs& o, float eqActing);

@@ -5528,3 +5528,54 @@ touch ~/models/.r70_align.STOP && launchctl bootout gui/$UID/com.perfecttexas.r7
 **红线（不要破）**：模型结构/参数量（8,602,098）、9 槽、hidden 1019、conv 96/192/384、
 Trinal-Clip δ1=3、γ=0.999、lr 3e-4、clip 0.2、熵 0 一律不动；训练细节
 （minibatch/epochs/device/workers/games/updates）可调。
+
+---
+
+### 11. 12-06 论文深度对齐修复 + 训练性能重构 + 半资源最大吞吐量标定
+
+#### 11.1 论文实现对齐复核与修复（对照 `/tmp/alphaholdem.txt`）
+
+| # | 发现项 | 修复内容 | 代码位置 |
+|---|---|---|---|
+| 1 | **加注槽位左移 bug**：`paperRaiseTos()` 跳过低于 `minRaiseTo` 的低档后密集输出，`legalMoves()` 顺次赋 `slotOfSize(0..m-1)`，导致 0.75x/1x 错落到 0.5x 槽，与动作张量列号错位 | `legalMoves()` 固定按 `i=0..4` 赋 `slotOfSize(i)`（槽 3..7 恒对应 0.5/0.75/1/1.5/2 倍底池），低档非法时绝不左移高档 | `src/hu.cpp` |
+| 2 | **动作张量历史通道第 4 行缺失完整合法掩码**（论文 Figure 3）：历史步第 4 行只标了已选的 1 个动作 | `HistEntry` 新增 `uint16_t legalMask`，`applyMove()` 动作前记录 9 位掩码，`encodeAhTensors()` 还原历史完整合法行 | `include/texas/hu.hpp`、`src/hu.cpp`、`src/features.cpp` |
+| 3 | **残留 16 维手工动作特征 `actFeat` 与 Critic 108 维死权重**：`ActorImpl` 仍拼 `encodeActionFeature` 并逐合法动作跑 7× FC（5–7× 冗余算力 + 7× 激活显存） | `ahNet` 改为直接 9 输出头 `head(2038→9)`、`l1(2688→1019)`，actor 参数 **8,602,106**（1.69M Conv + 6.92M FC，+0.02%）；Critic 去掉 108 维死权重（7,545,395 参）；`loadFrom` 严格拒绝旧形状检查点 | `include/texas/nn.hpp`、`src/nn.cpp` |
+| 4 | **Trinal-Clip 式 (3) 数学核实** | 论文第 159 行明确限定「when `Â_t < 0`」，当前代码正优势标准 PPO + 负优势 `max(surr, clip(r,1−ε,δ1)·Â)` 与式 (3) 四段完全等价，**属严格对齐而非偏离** | `src/learner.cpp`、`docs/R70_PAPER_ALIGN_CHANGES.md` |
+| 5 | **单智能体共享 Critic & 批次混洗 + 3 处工程 bug** | `sharedActor && ahNet` 下共享单个 Critic 并合并 SB/BB 批次均匀混洗；修复 `saveOptimizers` 座位 1 覆盖座位 0 的 bug；修复 `--resume` 后 `pool.rebuildBest(kBest)` 与 `mainElo` 未恢复；`cloneActor/Critic` 改为纯内存拷贝 | `src/main.cpp`、`src/learner.cpp`、`src/nn.cpp` |
+
+#### 11.2 性能优化重构
+
+1. **端到端 9 输出前向 `forwardAh`**：FC 算力降 ~5.5×、反向激活内存降 ~7×（此前 `minibatch=4096` 爆 42 GB OOM，现在 `minibatch=16384` 仅 ~9.9 GiB）。
+2. **紧凑 `ahOnly` `BatchTensors` + 零 CPU 往返 `Learner`**：跳过 640 维未用特征与每 minibatch 的 `lookup`/`nonzero` CPU-MPS 往返，内存再省 ~60%。
+3. **延迟批量 Critic 评估（`--defer-critic` / `evalCriticBatched`）**：rollout 跳过全部逐步骤 Critic 前向，采样后在 MPS 上大 batch 一次算完。
+4. **流式活跃牌局池（`--rollout-batch`）+ 修复多快照 MPS 推理缓存（`--mps-rollout` / `--mps-rollout-fp16`）**：打完一局立刻补新局消除尾延迟；shared-actor 合并 SB/BB 进同一 batch；按 `ActorImpl*` 缓存主策略与 K-Best 快照设备副本（修复旧版忽略快照的 bug），支持 FP16 推理（屏蔽前转 FP32）。
+
+**单测验证**：`cmake --build build -j5` 0 error / 0 新增 warning；`./build/perfecttexas_tests` **50,055 通过 / 0 失败**（含固定加注槽、历史 `legalMask`、`actFeat` 不敏感、`forwardAh` 一致性与流式采样+延迟 Critic 回归测试）。
+
+#### 11.3 半系统资源（≤ 5 核 CPU、≤ 16 GiB 内存）最大吞吐量测试
+
+硬件：Apple M1 Pro（10 核 CPU、32 GiB 统一内存、16 核 GPU）；半系统红线：**CPU ≤ 5.0 核、峰值内存 ≤ 16.0 GiB**。所有测试固定论文模型与算法超参（`--ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 --gamma 0.999 --gae-lambda 0.95 --historical-prob 1.0 --k-best 8 --league-auto`，`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 --threads 1`）。
+
+| 阶段 / 配置 | games | workers | rb | mb | ep | 稳态 hands/s | 稳态 samp/s | roll / val / upd (s) | CPU 核 | 峰值内存 (GiB) | 达标 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| 历史 P1 基线（CPU） | 54k | 6 | — | 512 | 4 | 12.1 | 25 | 4456s 总计 | ~5.3 | ~8.9 | — |
+| A1 CPU rollout + MPS upd | 4k | 4 | 0 | 2048 | 4 | 244 | 508 | 7.7 / 0.5 / 8.2 | 1.80 | 2.36 | ✅ |
+| A2 MPS rollout FP32 | 13.5k | 4 | 2048 | 2048 | 4 | 427 | 916 | 4.3 / 1.2 / 26.0 | 0.19 | 4.69 | ✅ |
+| A3 MPS rollout FP16 | 13.5k | 4 | 2048 | 2048 | 4 | 429 | 923 | 4.0 / 1.3 / 26.1 | 0.19 | 4.17 | ✅ |
+| B workers=1 / rb=4096 | 27k | 1 | 4096 | 2048 | 1 | 1,254 | 2,654 | 5.4 / 2.5 / 13.6 | 0.19 | 4.08 | ✅ |
+| C1 mb=1024 | 27k | 1 | 2048 | 1024 | 4 | 410 | 864 | 5.5 / 2.5 / 57.8 | 0.17 | 3.50 | ✅ |
+| C1 mb=2048 | 27k | 1 | 2048 | 2048 | 4 | 452 | 948 | 5.5 / 2.4 / 51.9 | 0.13 | 4.46 | ✅ |
+| C1 mb=4096 | 27k | 1 | 2048 | 4096 | 4 | 470 | 992 | 5.5 / 2.4 / 49.6 | 0.11 | 4.49 | ✅ |
+| C1 mb=8192 | 27k | 1 | 2048 | 8192 | 4 | 496 | 1,035 | 5.5 / 2.3 / 46.6 | 0.09 | 5.67 | ✅ |
+| C2 mb=16384 (27k) | 27k | 1 | 4096 | 16384 | 4 | 499 | 1,038 | 5.3 / 2.2 / 46.5 | 0.08 | 7.51 | ✅ |
+| C2 论文规模 54k / mb=8192 | 54k | 1 | 4096 | 8192 | 4 | 501 | 1,056 | 10.2 / 4.5 / 93.2 | 0.07 | 6.78 | ✅ |
+| **C2 论文规模 54k / mb=16384 (ep=4 最优)** | **54k** | **1** | **4096** | **16384** | **4** | **515** | **1,074** | **10.0 / 4.4 / 90.6** | **0.06** | **9.87** | **✅** |
+| C2 54k / mb=8192 / ep=2 | 54k | 1 | 4096 | 8192 | 2 | 888 | 1,849 | 10.0 / 4.5 / 46.3 | 0.09 | 6.71 | ✅ |
+| **C2 54k / mb=16384 / ep=1 (峰值吞吐最优)** | **54k** | **1** | **4096** | **16384** | **1** | **1,464** | **3,020** | **9.8 / 4.3 / 22.7** | **0.11** | **8.55** | **✅** |
+| C3 108k 内存探针 | 108k | 1 | 4096 | 16384 | 1 | 1,464 | 3,062 | 19.4 / 8.6 / 46.0 | 0.08 | 12.39 | ✅ |
+| **D1 真实 K=8 池 + 每轮落盘 (ep=1)** | **54k** | **1** | **4096** | **16384** | **1** | **945** | **1,938** | **29.5 / 4.6 / 23.1** | **0.43** | **15.20** | **✅** |
+| D2 真实 K=8 池 + 每轮落盘 (ep=4) | 54k | 1 | 4096 | 16384 | 4 | 405 | 826 | 37.4 / 4.4 / 91.5 | 0.25 | 16.00* | ⚠️ 贴线（改 `mb=8192` 可压至 ~12.5 GiB） |
+
+**结论与推荐运行参数（严格在 ≤5 核 CPU、≤16 GiB 内存内）**：
+- **纯训练最大吞吐（`epochs=1`）**：`--device mps --mps-rollout --mps-rollout-fp16 --workers 1 --threads 1 --rollout-batch 4096 --games 54000 --minibatch 16384 --epochs 1`，空池 **1,464 h/s（3,020 samp/s，较 P1 提速 121×）**，真实 K=8 池+每轮落盘 **945 h/s（1,938 samp/s）**，CPU 0.43 核、峰值内存 15.20 GiB。
+- **固定 `epochs=4` 最大吞吐（论文 4-epoch 口径）**：同上但 `--minibatch 8192 --epochs 4`（真实 K=8 池下留足内存余量至 ~12.5 GiB，避免 `mb=16384` 贴 16.00 GiB 线），空池 **501 h/s（`mb=16384` 达 515 h/s，较 P1 提速 42.5×）**，真实 K=8 池约 **~400 h/s**，CPU 仅 0.25 核。

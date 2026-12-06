@@ -29,6 +29,7 @@ struct Transition {
     // 截断用的双方整手已投入（起始筹码单位）。旧路径不读，零初始化不影响。
     std::array<float, kCardTensor> cardT{};
     std::array<float, kActTensor> actT{};
+    uint16_t legalMask = 0;   // R70：9 位合法动作掩码（ahNet 快速路径免构 actions 向量）
     float contribMe = 0.0f;   // 行动者整手已投入 / kStartingStack
     float contribOpp = 0.0f;  // 对手整手已投入 / kStartingStack
     std::vector<ActionOption> actions;  // 本节点的全部合法动作
@@ -208,6 +209,15 @@ struct RolloutConfig {
     // 决策污染 PPO，也让单 iter 样本量约为论文 131,072 的 1.8 倍。
     // 评估 / 旧 LSTM 路径保持 false（两座位都收集，行为逐位不变）。
     bool paperStrict = false;
+    // R70 性能优化：
+    //   deferCritic=true 时 rollout 跳过逐步骤 critic 前向，改在采样后按大 batch 在设备上
+    //   一次性算完所有 learner transition 的 t.value（动作采样从不依赖 t.value）。
+    //   rolloutBatch>0 时启用流式活跃牌局池（保持 M 局常驻、打完一局立刻补新局，
+    //   避免传统整批同步采样尾段退化到 batch=1）。
+    //   mpsMinBatch：小于该批大小的尾段直接走 CPU，避免 MPS kernel 启动与同步固定开销。
+    bool deferCritic = false;
+    int rolloutBatch = 0;
+    int mpsMinBatch = 64;
     bool oracleReward = true;      // 开天眼稠密奖励
     float oracleCoef = 0.05f;
     // R12：对「明显坏弃」加软惩罚（只在训练期、双方底牌已知时算）。
@@ -590,13 +600,14 @@ std::vector<float> riverRangeAt(const HUState& now, int targetSeat, const RangeO
 void teacherActionValues(const HUState& s, int seat, std::array<float, kNumActions>& q,
                          int samples = 1, int styles = 3);
 
-// 12-06 perf：把 rollout 里 actor/critic 的 forward 放到设备（MPS）上跑。
-// bench-device 实测 MPS 比 CPU 单线程快 15.4×（batch 2048），而 CPU 侧 profile 显示
-// 33% 时间耗在 NNPACK 的卷积核重打包上。MPS 不支持多线程并发调用，所以内部用一把
-// 全局 mutex 串行化 forward；牌局逻辑仍由多个 worker 线程并行。
-// 传 nullptr 关闭（回落到 CPU）。设备副本的权重需由调用方在每次采样前与 CPU 模型一致。
+// 12-06 perf：rollout 设备侧推理缓存（按 CPU ActorImpl* 索引，支持主策略与 K-Best 历史快照，
+// 修复旧版 2 槽全局指针忽略快照的 bug；可选 FP16 推理加速 Apple Silicon GPU）。
+// 传 dev=kCPU 或 nullptr 关闭并清空缓存。
 void setRolloutDeviceInfer(const nn::Actor* a0, const nn::Actor* a1,
                            const nn::Critic* c0, const nn::Critic* c1,
                            const torch::Device& dev);
+void configureRolloutDeviceInfer(const nn::Actor* latest0, const nn::Actor* latest1,
+                                 const torch::Device& dev, bool fp16 = false);
+void clearRolloutDeviceCache();
 
 }  // namespace texas

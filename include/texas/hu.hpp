@@ -103,6 +103,9 @@ struct HistEntry {
     // ratio = (delta - need) / (pot + need) 把加注映射回 5 个固定档，
     // 缺了这一维就会出现"面对下注时档位错位"（见 features.cpp::actOptionOf）。
     int16_t needBefore = 0;
+    // R70 论文 Figure 3：动作之前该节点的 9 位合法动作掩码（bit i = slot i 合法），
+    // 用于填充动作张量历史通道的第 4 行（legal actions）。
+    uint16_t legalMask = 0;
 };
 
 struct LegalMove {

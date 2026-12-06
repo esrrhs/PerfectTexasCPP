@@ -30,19 +30,18 @@ ActorImpl::ActorImpl(const ModelConfig& cfg) : config(cfg) {
         lstm = register_module("lstm", torch::nn::LSTM(opts));
     }
 
-    // R70 论文严格模式：ahNet 的 FC 主干只吃两条 ConvNet 的展平输出
-    // （card: w3×1×4，act: w3×1×3），**不再拼 388 维手工 node 特征**。
-    // 旧 LSTM 路径仍用 node + LSTM 末态，形状与旧检查点逐位兼容。
+    // R70 论文严格模式：ahNet 严格端到端（无 388 维手工 node、无 16 维手工 actFeat），
+    // FC 主干只吃两条 ConvNet 的展平输出（card: w3×1×4，act: w3×1×3 = 2688），
+    // 每状态只过一次 FC 直接输出 kNumActions=9 维 logits（旧 LSTM 路径逐动作打分）。
     const int64_t histDimOut = cfg.ahNet ? (cfg.convWidth3 * 1 * 4 + cfg.convWidth3 * 1 * 3)
                                          : cfg.lstmHidden;
-    const int64_t trunkDim = cfg.ahNet ? histDimOut : (kNodeInput + histDimOut);
-    const int64_t jointDim = trunkDim + kActionInput;
+    const int64_t jointDim = cfg.ahNet ? histDimOut : (kNodeInput + histDimOut + kActionInput);
 
     l1 = register_module("l1", torch::nn::Linear(jointDim, cfg.hidden));
     l2 = register_module("l2", torch::nn::Linear(cfg.hidden, cfg.hidden));
     l3 = register_module("l3", torch::nn::Linear(cfg.hidden, cfg.hidden));
     l4 = register_module("l4", torch::nn::Linear(cfg.hidden, cfg.hidden * 2));
-    head = register_module("head", torch::nn::Linear(cfg.hidden * 2, 1));
+    head = register_module("head", torch::nn::Linear(cfg.hidden * 2, cfg.ahNet ? kNumActions : 1));
 
     // R70：以下 10 个 Linear 是论文外的辅助头 / 残差支路（会把开天眼或
     // 组合级手工特征接进 logits）。**只在旧 LSTM 路径注册**，论文严格模式
@@ -91,35 +90,67 @@ std::pair<torch::Tensor, torch::Tensor> ActorImpl::forwardWithAux(
     return {out.logits, out.eqHat};
 }
 
+torch::Tensor ActorImpl::forwardAh(const torch::Tensor& cardT, const torch::Tensor& actT,
+                                   const torch::Tensor& legalMask) const {
+    if (!config.ahNet) {
+        throw std::runtime_error("ActorImpl::forwardAh 仅用于 ahNet 模型");
+    }
+    if (!cardT.defined() || !actT.defined()) {
+        throw std::runtime_error("ahNet forward 需要 cardT/actT 张量（ahNet 表征与 "
+                                 "range/search/teacher 等旧路径不兼容）");
+    }
+    const int64_t B = cardT.size(0);
+    torch::Tensor c = cardT.view({B, 6, 4, 13});
+    c = torch::relu(cardConv1->forward(c));
+    c = torch::relu(cardConv2->forward(c));
+    c = torch::relu(cardConv3->forward(c));
+    torch::Tensor a = actT.view({B, 24, 4, 9});
+    a = torch::relu(actConv1->forward(a));
+    a = torch::relu(actConv2->forward(a));
+    a = torch::relu(actConv3->forward(a));
+    torch::Tensor x = torch::cat({c.reshape({B, -1}), a.reshape({B, -1})}, /*dim=*/1);
+
+    torch::Tensor f1 = torch::relu(l1->forward(x));
+    torch::Tensor f2 = torch::relu(l2->forward(f1));
+    torch::Tensor f3 = torch::relu(l3->forward(f2));
+    torch::Tensor f4 = torch::relu(l4->forward(f3));
+    torch::Tensor logits = head->forward(f4);
+    // FP16 推理时必须先转 FP32 再填 -1e9（FP16 最大值 65504，直接填会变 -inf）。
+    if (logits.scalar_type() != torch::kFloat32) {
+        logits = logits.to(torch::kFloat32);
+    }
+    if (legalMask.defined()) {
+        torch::Tensor mask = legalMask.device() == logits.device()
+                                 ? legalMask
+                                 : legalMask.to(logits.device());
+        logits = logits.masked_fill(mask < 0.5f, -1e9f);
+    }
+    return logits;
+}
+
 ActorImpl::AuxOutputs ActorImpl::forwardAll(
     const torch::Tensor& node, const torch::Tensor& seq, const torch::Tensor& actFeat,
     const torch::Tensor& actSample, const torch::Tensor& actId,
     const torch::Tensor& rangeEq, const torch::Tensor& cardT, const torch::Tensor& actT) const {
-    torch::Tensor hLast;
     if (config.ahNet) {
-        // R63 P0-1：双 ConvNet 前向。输入 [B, kCardTensor]/[B, kActTensor] 展平
-        // 布局（ch-major），reshape 成 [B,C,4,13]/[B,C,4,9] 后过卷积，展平拼接。
         if (!cardT.defined() || !actT.defined()) {
             throw std::runtime_error("ahNet forward 需要 cardT/actT 张量（ahNet 表征与 "
                                      "range/search/teacher 等旧路径不兼容）");
         }
-        const int64_t B = node.size(0);
-        torch::Tensor c = cardT.view({B, 6, 4, 13});
-        c = torch::relu(cardConv1->forward(c));
-        c = torch::relu(cardConv2->forward(c));
-        c = torch::relu(cardConv3->forward(c));
-        torch::Tensor a = actT.view({B, 24, 4, 9});
-        a = torch::relu(actConv1->forward(a));
-        a = torch::relu(actConv2->forward(a));
-        a = torch::relu(actConv3->forward(a));
-        hLast = torch::cat({c.reshape({B, -1}), a.reshape({B, -1})}, /*dim=*/1);
-    } else {
-        auto lstmOut = lstm->forward(seq);
-        hLast = std::get<0>(std::get<1>(lstmOut)).squeeze(0);
+        const int64_t B = cardT.size(0);
+        torch::Tensor legalMask;
+        if (actSample.defined() && actId.defined() && actSample.numel() > 0) {
+            auto fopts = torch::TensorOptions().dtype(torch::kFloat32).device(cardT.device());
+            legalMask = torch::zeros({B, kNumActions}, fopts);
+            torch::Tensor sIdx = actSample.to(cardT.device(), torch::kLong);
+            torch::Tensor aIdx = actId.to(cardT.device(), torch::kLong);
+            legalMask.index_put_({sIdx, aIdx}, torch::ones({sIdx.size(0)}, fopts));
+        }
+        return AuxOutputs{forwardAh(cardT, actT, legalMask), torch::Tensor(), torch::Tensor()};
     }
-    // R70 论文严格模式：主干编码只含两条 ConvNet 的输出（end-to-end，
-    // 不编码 388 维 handcrafted node features）。旧 LSTM 路径才拼 node。
-    torch::Tensor x = config.ahNet ? hLast : torch::cat({node, hLast}, /*dim=*/1);
+    auto lstmOut = lstm->forward(seq);
+    torch::Tensor hLast = std::get<0>(std::get<1>(lstmOut)).squeeze(0);
+    torch::Tensor x = torch::cat({node, hLast}, /*dim=*/1);
 
     // joint 的前段是主干编码（宽度随 ahNet/LSTM 变），后 16 列是动作特征；
     // 从实际张量宽度推导，避免两处维度口径漂移。
@@ -227,8 +258,15 @@ bool ActorImpl::loadFrom(const std::string& path) {
             archive.load_from(path);
             Module::load(archive);
             return true;
-        } catch (const std::exception&) {
-            // fall through
+        } catch (const std::exception& e) {
+            // ahNet 检查点必须严格匹配（禁止退回旧 LSTM 的逐模块宽松加载，
+            // 否则旧版逐动作打分 head(1) 或 l1(2704) 会被半载或静默失败）。
+            if (config.ahNet) {
+                std::printf("  actor: ahNet 检查点形状不兼容（拒绝加载 %s: %s）\n", path.c_str(),
+                            e.what());
+                return false;
+            }
+            // fall through for legacy LSTM checkpoints
         }
     }
     try {
@@ -306,10 +344,9 @@ CriticImpl::CriticImpl(const ModelConfig& cfg) : config(cfg) {
 
     const int64_t histDimOut = cfg.ahNet ? (cfg.convWidth3 * 1 * 4 + cfg.convWidth3 * 1 * 3)
                                          : cfg.lstmHidden;
-    // R70 严格模式：critic 与 actor 共用两条 ConvNet 的表征，不读 388 维手工
-    // node；extra 在 rollout 里被置零（V 是信息集上的条件期望）。
-    const int64_t allDim = cfg.ahNet ? (histDimOut + kExtraInput)
-                                     : (kNodeInput + histDimOut + kExtraInput);
+    // R70 严格模式：critic 只读两条 ConvNet 的展平输出（2688 维），不拼 388 维手工 node，
+    // 也不拼 108 维开天眼 extra（不再分配 108×hidden 个全零死权重）。
+    const int64_t allDim = cfg.ahNet ? histDimOut : (kNodeInput + histDimOut + kExtraInput);
     c1 = register_module("c1", torch::nn::Linear(allDim, cfg.hidden));
     c2 = register_module("c2", torch::nn::Linear(cfg.hidden, cfg.hidden));
     c3 = register_module("c3", torch::nn::Linear(cfg.hidden, cfg.hidden));
@@ -320,30 +357,42 @@ CriticImpl::CriticImpl(const ModelConfig& cfg) : config(cfg) {
     torch::nn::init::zeros_(out->bias);
 }
 
+torch::Tensor CriticImpl::forwardAh(const torch::Tensor& cardT, const torch::Tensor& actT) const {
+    if (!config.ahNet) {
+        throw std::runtime_error("CriticImpl::forwardAh 仅用于 ahNet 模型");
+    }
+    if (!cardT.defined() || !actT.defined()) {
+        throw std::runtime_error("ahNet critic forward 需要 cardT/actT 张量");
+    }
+    const int64_t B = cardT.size(0);
+    torch::Tensor c = cardT.view({B, 6, 4, 13});
+    c = torch::relu(cardConv1->forward(c));
+    c = torch::relu(cardConv2->forward(c));
+    c = torch::relu(cardConv3->forward(c));
+    torch::Tensor a = actT.view({B, 24, 4, 9});
+    a = torch::relu(actConv1->forward(a));
+    a = torch::relu(actConv2->forward(a));
+    a = torch::relu(actConv3->forward(a));
+    torch::Tensor x = torch::cat({c.reshape({B, -1}), a.reshape({B, -1})}, /*dim=*/1);
+
+    torch::Tensor q1 = torch::relu(c1->forward(x));
+    torch::Tensor q2 = torch::relu(c2->forward(q1));
+    torch::Tensor q3 = torch::relu(c3->forward(q2));
+    torch::Tensor q4 = torch::relu(c4->forward(q3));
+    torch::Tensor v = out->forward(q4);
+    if (v.scalar_type() != torch::kFloat32) v = v.to(torch::kFloat32);
+    return v;
+}
+
 torch::Tensor CriticImpl::forward(const torch::Tensor& node, const torch::Tensor& seq,
                                   const torch::Tensor& extra, const torch::Tensor& cardT,
                                   const torch::Tensor& actT) const {
-    torch::Tensor hLast;
     if (config.ahNet) {
-        if (!cardT.defined() || !actT.defined()) {
-            throw std::runtime_error("ahNet critic forward 需要 cardT/actT 张量");
-        }
-        const int64_t B = node.size(0);
-        torch::Tensor c = cardT.view({B, 6, 4, 13});
-        c = torch::relu(cardConv1->forward(c));
-        c = torch::relu(cardConv2->forward(c));
-        c = torch::relu(cardConv3->forward(c));
-        torch::Tensor a = actT.view({B, 24, 4, 9});
-        a = torch::relu(actConv1->forward(a));
-        a = torch::relu(actConv2->forward(a));
-        a = torch::relu(actConv3->forward(a));
-        hLast = torch::cat({c.reshape({B, -1}), a.reshape({B, -1})}, /*dim=*/1);
-    } else {
-        auto lstmOut = lstm->forward(seq);
-        hLast = std::get<0>(std::get<1>(lstmOut)).squeeze(0);
+        return forwardAh(cardT, actT);
     }
-    torch::Tensor x = config.ahNet ? torch::cat({hLast, extra}, /*dim=*/1)
-                                   : torch::cat({node, hLast, extra}, /*dim=*/1);
+    auto lstmOut = lstm->forward(seq);
+    torch::Tensor hLast = std::get<0>(std::get<1>(lstmOut)).squeeze(0);
+    torch::Tensor x = torch::cat({node, hLast, extra}, /*dim=*/1);
 
     torch::Tensor q1 = torch::relu(c1->forward(x));
     torch::Tensor q2 = torch::relu(c2->forward(q1));
@@ -369,46 +418,32 @@ bool CriticImpl::loadFrom(const std::string& path) {
     }
 }
 
-namespace {
-
-std::string uniqueTempPath() {
-    static std::atomic<int> counter{0};
-    return "/tmp/perfecttexas_clone_" + std::to_string(::getpid()) + "_" +
-           std::to_string(counter.fetch_add(1)) + ".pt";
-}
-
-}  // namespace
-
 Actor cloneActor(const Actor& src) {
-    const std::string tmp = uniqueTempPath();
-    {
-        torch::serialize::OutputArchive ar;
-        src->save(ar);
-        ar.save_to(tmp);
-    }
     Actor dst(std::make_shared<ActorImpl>(src->config));
-    torch::serialize::InputArchive in;
-    in.load_from(tmp);
-    dst->load(in);
-    std::filesystem::remove(tmp);
-    dst->to(src->parameters()[0].device());
+    auto sp = src->parameters();
+    auto dp = dst->parameters();
+    if (!sp.empty()) {
+        dst->to(sp[0].device(), sp[0].scalar_type());
+        torch::NoGradGuard ng;
+        for (size_t i = 0; i < dp.size() && i < sp.size(); ++i) {
+            dp[i].data().copy_(sp[i].data());
+        }
+    }
     dst->eval();
     return dst;
 }
 
 Critic cloneCritic(const Critic& src) {
-    const std::string tmp = uniqueTempPath();
-    {
-        torch::serialize::OutputArchive ar;
-        src->save(ar);
-        ar.save_to(tmp);
-    }
     Critic dst(std::make_shared<CriticImpl>(src->config));
-    torch::serialize::InputArchive in;
-    in.load_from(tmp);
-    dst->load(in);
-    std::filesystem::remove(tmp);
-    dst->to(src->parameters()[0].device());
+    auto sp = src->parameters();
+    auto dp = dst->parameters();
+    if (!sp.empty()) {
+        dst->to(sp[0].device(), sp[0].scalar_type());
+        torch::NoGradGuard ng;
+        for (size_t i = 0; i < dp.size() && i < sp.size(); ++i) {
+            dp[i].data().copy_(sp[i].data());
+        }
+    }
     dst->eval();
     return dst;
 }
