@@ -58,21 +58,16 @@ void evalCriticBatched(const nn::Critic& critic, const torch::Device& device,
 // 教师回放用的紧凑样本：只保留 actor 输入、合法动作和教师 Q。
 // 动作特征也存下来，蒸馏时不需要重新构造状态。
 struct TeacherSample {
-    std::array<float, kNodeInput> node{};
-    std::array<float, kSeqInput> seq{};
+    std::array<float, kCardTensor> cardT{};
+    std::array<float, kActTensor> actT{};
+    std::array<float, kNumActions> legalMask{};
     std::array<float, kNumActions> q{};
-    float rangeEq = 0.5f;  // 采集时算好的范围胜率特征（与 PPO 前向口径一致）
     std::vector<ActionOption> actions;
 };
 
-// 价值回放的紧凑样本：价值网输入 + 当时的回报目标。
-// 回报是那条轨迹的 GAE 回报，作为回归目标仍然有效；跨轮回放让 critic 在
-// 更宽的状态分布上多跑几轮，压住"只拟合当前这一批"的过拟合。实测价值网
-// 与回报的相关系数长期只有 0.2~0.4，优势估计因此很吵（见 README）。
 struct CriticSample {
-    std::array<float, kNodeInput> node{};
-    std::array<float, kSeqInput> seq{};
-    std::array<float, kExtraInput> extra{};
+    std::array<float, kCardTensor> cardT{};
+    std::array<float, kActTensor> actT{};
     float ret = 0.0f;
 };
 

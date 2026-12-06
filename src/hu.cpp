@@ -18,7 +18,7 @@ int g_defaultMaxRaises = kNoRaiseCap;
 constexpr double kPaperFrac[5] = {0.5, 0.75, 1.0, 1.5, 2.0};
 
 // 无加注上限时一手牌的动作条数可能超过 kMaxHist。满了之后**左移**而不是
-// 直接丢弃：网络只看最近 12 步，丢掉最新的会让 LSTM 看到过期的历史。
+// 直接丢弃，保证编码最近动作历史时始终保留最新步。
 void pushHist(HUState& s, int seat, int kind, int to, int needBefore, uint16_t legalMask) {
     if (s.histLen >= kMaxHist) {
         std::memmove(&s.hist[0], &s.hist[1], sizeof(HistEntry) * (kMaxHist - 1));

@@ -4,7 +4,7 @@
 //   perfecttexas eval   --resume DIR [--vs rule|random|self] [--hands N]
 //   perfecttexas bench  [--hands N]
 //
-// train  自对局 PPO 训练（不完全信息 actor + 开天眼 critic）
+// train  自对局 PPO 训练（纯不完全信息 AlphaHoldem 双 ConvNet + Trinal-Clip PPO）
 // eval   拿存盘模型对固定基准打对局，报每手净收益与标准误
 // bench  未训练策略分别打规则机器人和随机策略，作为强度下限
 
@@ -98,56 +98,27 @@ std::vector<std::string> argValues(int argc, char** argv, const char* key) {
 
 void usage() {
     std::printf(
-        "PerfectTexasCPP —— 单挑无限注德州的自对局强化学习（PPO + 完美信息蒸馏）\n"
+        "PerfectTexasCPP —— 单挑无限注德州端到端自对局强化学习（AlphaHoldem 双 ConvNet + Trinal-Clip PPO）\n"
         "\n"
         "用法:\n"
-        "  perfecttexas train [--updates N] [--games N] [--lr F] [--hidden N] [--lstm N]\n"
-        "                     [--out DIR] [--resume DIR] [--freeze-opponent DIR] [--threads N]\n"
-        "                     [--device auto|cpu|cuda|mps] [--mps]（采样恒在 CPU；设备只跑 PPO 更新）\n"
-        "                     [--freeze-temp F] [--freeze-greedy]\n"
-        "                     [--shared-actor]\n"
-        "                     [--workers N] [--league F] [--rule-prob F] [--random-prob F]\n"
-        "                     [--pro-prob F] [--search-prob F] [--search-samples N]\n"
-        "                     [--solid-prob F] [--tight-prob F] [--trapper-prob F]\n"
-        "                     [--shark-prob F] [--spammer-prob F] [--maniac-prob F] [--ranger-prob F]\n"
-        "                     [--ranger-air F]\n"
-        "                     [--archive-ratio F] [--recent N] [--archive N]\n"
-        "                     [--max-raises N] [--oracle-iters N]\n"
-        "                     [--eval-every N] [--eval-games N]\n"
-        "                     [--oracle-coef F] [--no-oracle] [--seed N]\n"
-        "                     [--entropy F] [--entropy-final F]\n"
-        "                     [--teacher-coef F] [--teacher-temp F] [--teacher-prob F]\n"
-        "                     [--teacher-samples N] [--teacher-styles N] [--teacher-decay N]\n"
-        "                     [--teacher-replay N] [--teacher-replay-steps N]\n"
-        "                     [--teacher-replay-coef F]\n"
-        "                     [--critic-replay N] [--critic-replay-epochs N]\n"
-        "                     [--critic-weight-decay F] [--critic-extra-epochs N]\n"
-        "                     [--critic-info-set]\n"
-        "                     [--range-eq N] [--range-eq-iters N]\n"
-        "                     [--search-opp-prob F] [--search-opp-samples N]\n"
-        "                     [--expert-prob F] [--expert-samples N]\n"
-        "                     [--metric-baseline DIR] [--metric-h2h-hands N]\n"
-        "                     [--metric-anchor-hands N] [--metric-hidden N] [--metric-lstm N]\n"
-        "                     [--league-auto] [--league-rr-hands N] [--league-window N]\n"
-        "                     [--champion-prob F] [--league-beta F] [--k-best K]\n"
-        "                     [--conv-w1 N] [--conv-w2 N] [--conv-w3 N] [--gamma F]\n"
+        "  perfecttexas train [--updates N] [--games N] [--lr F] [--hidden N]\n"
+        "                     [--conv-w1 N] [--conv-w2 N] [--conv-w3 N] [--gamma F] [--gae-lambda F]\n"
+        "                     [--trinal-clip F] [--value-clip] [--clip F] [--entropy F]\n"
+        "                     [--out DIR] [--resume DIR] [--threads N] [--workers N]\n"
+        "                     [--device auto|cpu|cuda|mps] [--mps-rollout] [--mps-rollout-fp16]\n"
+        "                     [--rollout-batch N] [--mps-min-batch N] [--minibatch N] [--epochs N]\n"
+        "                     [--shared-actor] [--historical-prob F] [--k-best K] [--league-auto]\n"
+        "                     [--eval-every N] [--eval-games N] [--league-rr-hands N]\n"
+        "                     [--save-every N] [--max-raises N] [--seed N]\n"
         "  perfecttexas eval  --resume DIR [--ensemble DIR]... [--vs rule|random|pro|search|solid|mix|self]\n"
-        "                     [--hands N] [--seed N] [--policy-search N] [--range-search N]\n"
-        "                     [--temp F] [--greedy]\n"
-        "                     [--amount-mid] [--hidden N] [--lstm N]\n"
-        "  perfecttexas match  --a DIR [--ensemble DIR]... --b DIR [--hands N] [--seed N]\n"
-        "                     [--search-a N] [--range-search N]\n"
+        "                     [--hands N] [--seed N] [--temp F] [--greedy] [--hidden N]\n"
+        "  perfecttexas match --a DIR [--ensemble DIR]... --b DIR [--hands N] [--seed N]\n"
         "                     [--a-temp F] [--a-greedy] [--b-temp F] [--b-greedy]\n"
-        "                     [--a-amount-mid] [--a-sb DIR] [--a-bb DIR] [--hidden N] [--lstm N]\n"
-        "                     [--b-hidden N] [--b-lstm N]（B 侧网络尺寸，默认同 A）\n"
-        "  perfecttexas soup   --a DIR --b DIR --out DIR [--alpha F]\n"
+        "                     [--hidden N] [--b-hidden N]\n"
+        "  perfecttexas soup  --a DIR --b DIR --out DIR [--alpha F]\n"
         "  perfecttexas botmatch [--a pro|rule|search|random] [--b ...] [--hands N] [--seed N]\n"
-        "  perfecttexas probe  [--resume DIR] [--teacher-q]\n"
-        "  perfecttexas distill [--steps N] [--teacher-samples N]\n"
         "  perfecttexas slumbot [--resume DIR] [--hands N] [--temp F] [--seed N] [--delay-ms N]\n"
         "                       [--policy actor|fold|random] [--log FILE.csv]\n"
-        "                       [--allin-guard-pre F] [--allin-guard-post F]\n"
-        "                       [--range-eq N] [--range-eq-iters N]\n"
         "                       [--river-cfr N] [--river-cfr-min-pot N] [--river-cfr-raises N]\n"
         "  perfecttexas slumbot-analyze --csv FILE.csv  逐决策算事后胜率，定位漏点\n"
         "  perfecttexas allin-audit --csv FILE.csv...  全下决策审计（按座位/街/推接）\n"
@@ -155,8 +126,7 @@ void usage() {
         "  perfecttexas commit-audit --csv FILE.csv... 弃牌前投入审计（按投入深度/弃牌街）\n"
         "  perfecttexas slumbot-decisions --csv FILE.csv... 导出 Slumbot 逐决策样本（含手牌百分位）\n"
         "  perfecttexas showdown --resume DIR --vs solid|rule|pro|search|random|ranger|cfr\n"
-        "                     [--hands N] [--seed N] [--temp F] [--range-eq N]\n"
-        "                     [--ranger-air F] [--opp-cfr-iters N] [--opp-cfr-min-pot N]\n"
+        "                     [--hands N] [--seed N] [--temp F]\n"
         "                     摊牌诊断：按摊牌/非摊牌拆收益 + 双方摊牌牌型分布\n"
         "  perfecttexas slumbot-fit --csv FILE.csv [--csv ...] --out DIR [--resume DIR]\n"
         "                     [--epochs N] [--lr F] [--holdout-every N]\n"
@@ -584,16 +554,9 @@ int cmdBenchDevice(int argc, char** argv) {
     const int iters = argInt(argc, argv, "--iters", 8);
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
-    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
-    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
-    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    // R70 12-06：bench 默认 ahNet=false ⇒ 测的是旧 LSTM 路径，与训练用的 8.6M
-    // 伪孪生网络完全不同。必须显式 --ah-net 才能测到真实网络的吞吐。
-    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     std::printf("torch %s | cpu_threads=%d | cuda=%d | mps=%d\n", TORCH_VERSION,
                 torch::get_num_threads(), int(torch::cuda::is_available()),
                 int(torch::mps::is_available()));
@@ -608,25 +571,11 @@ int cmdBenchDevice(int argc, char** argv) {
     if (torch::cuda::is_available()) devs.push_back(torch::kCUDA);
 
     auto makeTensors = [&](int64_t B, const torch::Device& dev) {
-        const int64_t L = B * 5;
         auto opts = torch::TensorOptions().dtype(torch::kFloat32).device(dev);
-        torch::Tensor node = torch::rand({B, texas::kNodeInput}, opts);
-        torch::Tensor seq = torch::rand({B, texas::kHistSteps, texas::kHistDim}, opts);
-        torch::Tensor feat = torch::rand({L, texas::kActionInput}, opts);
-        torch::Tensor sample = torch::randint(0, B, {L},
-                            torch::TensorOptions().dtype(torch::kLong).device(dev));
-        torch::Tensor id = torch::randint(0, texas::kNumActions, {L},
-                          torch::TensorOptions().dtype(torch::kLong).device(dev));
-        torch::Tensor rq = torch::rand({B}, opts);
-        // R70 12-06：ahNet 的 forward 强制需要稀疏表征 cardT/actT，缺失会抛
-        // runtime_error；旧 LSTM 路径不需要，故按 mc.ahNet 生成。
-        torch::Tensor card, actT, legalMask;
-        if (mc.ahNet) {
-            card = torch::rand({B, texas::kCardTensor}, opts);
-            actT = torch::rand({B, texas::kActTensor}, opts);
-            legalMask = torch::ones({B, texas::kNumActions}, opts);
-        }
-        return std::make_tuple(node, seq, feat, sample, id, rq, card, actT, legalMask);
+        torch::Tensor card = torch::rand({B, texas::kCardTensor}, opts);
+        torch::Tensor actT = torch::rand({B, texas::kActTensor}, opts);
+        torch::Tensor legalMask = torch::ones({B, texas::kNumActions}, opts);
+        return std::make_tuple(card, actT, legalMask);
     };
 
     std::printf("\n%-5s %6s %14s %14s %14s\n", "dev", "batch", "forward ms", "fwd_fp16 ms",
@@ -639,23 +588,16 @@ int cmdBenchDevice(int argc, char** argv) {
             auto opt = std::make_unique<torch::optim::Adam>(
                 actor->parameters(), torch::optim::AdamOptions(1e-4));
             auto tup = makeTensors(B, dev);
-            auto& node = std::get<0>(tup);
-            auto& seq = std::get<1>(tup);
-            auto& feat = std::get<2>(tup);
-            auto& sample = std::get<3>(tup);
-            auto& id = std::get<4>(tup);
-            auto& rq = std::get<5>(tup);
-            auto& card = std::get<6>(tup);
-            auto& actT = std::get<7>(tup);
-            auto& legalMask = std::get<8>(tup);
+            auto& card = std::get<0>(tup);
+            auto& actT = std::get<1>(tup);
+            auto& legalMask = std::get<2>(tup);
 
             auto sync = [&]() {
                 if (dev.type() == torch::kMPS) torch::mps::synchronize();
                 if (dev.type() == torch::kCUDA) torch::cuda::synchronize();
             };
             auto runFwd = [&]() {
-                if (mc.ahNet) return actor->forwardAh(card, actT, legalMask);
-                return actor->forward(node, seq, feat, sample, id, rq, card, actT);
+                return actor->forwardAh(card, actT, legalMask);
             };
             // 预热：第一次前向会触发内核编译/内存分配，不计入。
             {
@@ -679,7 +621,7 @@ int cmdBenchDevice(int argc, char** argv) {
                     .count() / double(iters);
 
             double fwd16Ms = -1.0;
-            if (mc.ahNet && dev.type() != torch::kCPU) {
+            if (dev.type() != torch::kCPU) {
                 try {
                     torch::NoGradGuard ng;
                     texas::nn::Actor actor16 = texas::nn::cloneActor(actor);
@@ -762,54 +704,21 @@ int cmdTrain(int argc, char** argv) {
 
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
-    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
-    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
-    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    // R63 P0-1：AlphaHoldem 双 ConvNet 表征（取代 LSTM 序列支路）。
-    mc.ahNet = hasFlag(argc, argv, "--ah-net");
-    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
-    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
-    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    // 兼容性守卫：ahNet 换掉了序列编码，未适配的旧路径一律显式拒绝，
-    // 不允许静默喂零张量（那会变成不可诊断的垃圾策略）。
-    if (mc.ahNet && !resumeDir.empty() &&
-        std::filesystem::exists(resumeDir + "/actor0.pt")) {
-        // 已有检查点时区分类型：ahNet（card_conv1 键存在）可续跑；LSTM 拒。
-        // 只查键不整载，缺键 = LSTM 旧检查点。
-        bool resumeIsAh = false;
-        try {
-            torch::serialize::InputArchive probe;
-            probe.load_from(resumeDir + "/actor0.pt");
-            torch::serialize::InputArchive sub;
-            probe.read("card_conv1", sub);
-            resumeIsAh = true;
-        } catch (const std::exception&) {
-        }
-        if (!resumeIsAh) {
-            std::printf("!! --ah-net 不能 --resume 旧 LSTM 检查点（ahNet 检查点可正常续跑）\n");
-            return 1;
-        }
-    }
-    if (mc.ahNet && sharedActor) {
-        // R66 论文对齐：伪孪生共享 actor。ah-net 的 batch 已含 cardT/actT，
-        // 共享分支 updateActorOnly 与座位无关；冒烟 + 单测验证后再放开。
+    if (sharedActor) {
         std::printf("shared actor: ah-net 伪孪生模式（SB/BB 共用一套参数）\n");
     }
-    if (mc.ahNet) {
-        if (argDouble(argc, argv, "--teacher-coef", 0.0) > 0.0 ||
-            argInt(argc, argv, "--teacher-replay", 0) > 0 ||
-            argInt(argc, argv, "--critic-replay", 0) > 0 ||
-            argDouble(argc, argv, "--range-eq", 0.0) > 0 ||
-            argDouble(argc, argv, "--search-opp-prob", 0.0) > 0 ||
-            argDouble(argc, argv, "--expert-prob", 0.0) > 0 ||
-            argInt(argc, argv, "--range-search", 0) > 0) {
-            std::printf("!! --ah-net 与 teacher/rangeEq/search 系旧路径不兼容（表征已换）\n");
-            return 1;
-        }
+    if (argDouble(argc, argv, "--teacher-coef", 0.0) > 0.0 ||
+        argInt(argc, argv, "--teacher-replay", 0) > 0 ||
+        argInt(argc, argv, "--critic-replay", 0) > 0 ||
+        argDouble(argc, argv, "--range-eq", 0.0) > 0 ||
+        argDouble(argc, argv, "--search-opp-prob", 0.0) > 0 ||
+        argDouble(argc, argv, "--expert-prob", 0.0) > 0 ||
+        argInt(argc, argv, "--range-search", 0) > 0) {
+        std::printf("!! ahNet 模式与 teacher/rangeEq/search 系旧路径不兼容\n");
+        return 1;
     }
 
     texas::ModelSet models;
@@ -835,7 +744,7 @@ int cmdTrain(int argc, char** argv) {
         }
     }
 
-    const bool sharedCritic = sharedActor && mc.ahNet;
+    const bool sharedCritic = sharedActor;
     if (sharedActor) {
         // 从两个座位的参数平均出发，然后把 actor1 指到同一个模块。之后再训练
         // 就是一个网络同时吃两个座位的数据；评估时存盘会写两份相同的 actor。
@@ -986,7 +895,6 @@ int cmdTrain(int argc, char** argv) {
     const int metricH2hHands = argInt(argc, argv, "--metric-h2h-hands", 8000);
     const int metricAnchorHands = argInt(argc, argv, "--metric-anchor-hands", 4000);
     const int metricHidden = argInt(argc, argv, "--metric-hidden", static_cast<int>(mc.hidden));
-    const int metricLstm = argInt(argc, argv, "--metric-lstm", static_cast<int>(mc.lstmHidden));
 
     // ---- R63 P0-4：联赛自动化 ----
     // 每 eval 间隔跑一次小型循环赛：当前策略 vs 池内最近 K 个快照（champion
@@ -1026,9 +934,8 @@ int cmdTrain(int argc, char** argv) {
     texas::nn::Actor metricBase[2];
     bool hasMetric = false;
     if (!metricBaselineDir.empty()) {
-        texas::nn::ModelConfig mbc;
+        texas::nn::ModelConfig mbc = mc;
         mbc.hidden = metricHidden;
-        mbc.lstmHidden = metricLstm;
         for (int s = 0; s < 2; ++s) {
             metricBase[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mbc));
         }
@@ -1109,18 +1016,11 @@ int cmdTrain(int argc, char** argv) {
     const int mpsMinBatch = argInt(argc, argv, "--mps-min-batch", 64);
     const int chunksPerWorkerArg = argInt(argc, argv, "--chunks-per-worker", -1);
     if (mpsRollout) {
-        if (mc.ahNet) {
-            texas::configureRolloutDeviceInfer(&models.actor[0], &models.actor[1], device,
-                                               mpsRolloutFp16);
-            std::printf("rollout forward: 设备侧缓存（%s, %s, min-batch=%d）\n",
-                        device.type() == torch::kMPS ? "mps" : "cuda",
-                        mpsRolloutFp16 ? "fp16" : "fp32", mpsMinBatch);
-        } else {
-            texas::setRolloutDeviceInfer(&trainActor[0], &trainActor[1], &trainCritic[0],
-                                         &trainCritic[1], device);
-            std::printf("rollout forward: 设备侧（%s，串行锁）\n",
-                        device.type() == torch::kMPS ? "mps" : "cuda");
-        }
+        texas::configureRolloutDeviceInfer(&models.actor[0], &models.actor[1], device,
+                                           mpsRolloutFp16);
+        std::printf("rollout forward: 设备侧缓存（%s, %s, min-batch=%d）\n",
+                    device.type() == torch::kMPS ? "mps" : "cuda",
+                    mpsRolloutFp16 ? "fp16" : "fp32", mpsMinBatch);
     } else {
         texas::clearRolloutDeviceCache();
     }
@@ -1139,7 +1039,7 @@ int cmdTrain(int argc, char** argv) {
             copyParams(*models.actor[s], *trainActor[s]);
             copyParams(*models.critic[s], *trainCritic[s]);
         }
-        if (mpsRollout && mc.ahNet) {
+        if (mpsRollout) {
             texas::configureRolloutDeviceInfer(&models.actor[0], &models.actor[1], device,
                                                mpsRolloutFp16);
         }
@@ -1183,12 +1083,8 @@ int cmdTrain(int argc, char** argv) {
     texas::nn::Actor bigPotActor[2];
     const std::string bigPotDir = argStr(argc, argv, "--big-pot-opponent", "");
     if (!bigPotDir.empty()) {
-        // 克隆对手是 R36 的旧 LSTM 检查点；A 侧 --ah-net 不得外溢到它，
-        // 否则形状不匹配、装不上（R65 冒烟前修掉）。
-        texas::nn::ModelConfig mcOpp = mc;
-        mcOpp.ahNet = false;
         for (int s = 0; s < 2; ++s) {
-            bigPotActor[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mcOpp));
+            bigPotActor[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
         }
         if (!loadActors(bigPotActor, bigPotDir)) {
             std::printf("cannot load big-pot opponent from %s\n", bigPotDir.c_str());
@@ -1309,7 +1205,7 @@ int cmdTrain(int argc, char** argv) {
     // 这里只清理论文之外的成分；lr / clip / γ / λ / δ / 网络尺寸 / 熵 /
     // minibatch / updates / games 的论文配方仍由命令行显式给出，不动。
     // ================================================================
-    const bool paperStrict = mc.ahNet;
+    const bool paperStrict = true;
     if (paperStrict) {
         rcfg.paperStrict = true;
         // 性能优化：rollout 阶段跳过逐步骤 critic 前向，改在采样后用大 batch 在设备上批量算完。
@@ -1379,36 +1275,16 @@ int cmdTrain(int argc, char** argv) {
                                                   rcfg.extraOpponentProb));
     const std::string capText =
         (maxRaises == 0) ? std::string("无（ACPC 口径）") : std::to_string(maxRaises) + " 次/街";
-    std::printf("PerfectTexasCPP train | 单挑 NLHE %d 筹码 = %dBB | 节点特征 %d + 开天眼 %d + 序列 %d\n",
-                texas::kStartingStack, texas::kStartingStack / texas::kBigBlind, texas::kNodeInput,
-                texas::kExtraInput, texas::kSeqInput);
-    std::printf("  blinds %d/%d | 加注上限 %s | oracle=%.2f\n", texas::kSmallBlind,
-                texas::kBigBlind, capText.c_str(),
-                rcfg.oracleReward ? rcfg.oracleCoef : 0.0f);
-    if (pcfg.auxEquityCoef > 0.0f) {
-        std::printf("  aux equity head: coef=%.3f（不完全信息 -> 开天眼胜率）\n",
-                    pcfg.auxEquityCoef);
-    }
-    if (pcfg.oppModelCoef > 0.0f) {
-        std::printf("  opp model head: coef=%.3f（不完全信息 -> 对手牌力百分位）\n",
-                    pcfg.oppModelCoef);
-    }
-    if (rcfg.oracleExact) {
-        std::printf("  oracle-exact: 翻牌精确枚举 990 种，翻前 %d 次抽样\n", rcfg.equityIters);
-    }
-    if (rcfg.rangeEqSamples > 0) {
-        std::printf("  rangeEq: samples=%d iters=%d（组合级后验范围胜率，作为输入特征）\n",
-                    rcfg.rangeEqSamples, rcfg.rangeEqIters);
-    }
-    if (rcfg.searchOppProb > 0.0f) {
-        std::printf("  search opponent: prob=%.3f samples=%d（河牌范围条件化搜索，近似 BR）\n",
-                    rcfg.searchOppProb, rcfg.searchOppSamples);
-    }
-    std::printf("  hidden=%lld lstm=%lld | conv=%lld/%lld/%lld | ahNet=%d | device=%s"
+    std::printf("PerfectTexasCPP train | 单挑 NLHE %d 筹码 = %dBB | 牌张量 %d (6x4x13) + 动作张量 %d (24x4x9)\n",
+                texas::kStartingStack, texas::kStartingStack / texas::kBigBlind,
+                texas::kCardTensor, texas::kActTensor);
+    std::printf("  blinds %d/%d | 加注上限 %s\n", texas::kSmallBlind,
+                texas::kBigBlind, capText.c_str());
+    std::printf("  hidden=%lld | conv=%lld/%lld/%lld | ahNet=1 | device=%s"
                 " | games/update=%d | workers=%d\n",
-                static_cast<long long>(mc.hidden), static_cast<long long>(mc.lstmHidden),
+                static_cast<long long>(mc.hidden),
                 static_cast<long long>(mc.convWidth1), static_cast<long long>(mc.convWidth2),
-                static_cast<long long>(mc.convWidth3), mc.ahNet ? 1 : 0, deviceName(device),
+                static_cast<long long>(mc.convWidth3), deviceName(device),
                 games, workers);
     // R70：PPO 超参回显（论文口径：gamma 0.999 / lambda 0.95 / clip 0.2 /
     // Trinal-Clip delta1=3 / Adam 3e-4 / 熵 0 / value-clip）。P0 门禁按这些值核对。
@@ -1674,10 +1550,10 @@ int cmdTrain(int argc, char** argv) {
                         for (const texas::Transition& t : tr[s]) {
                             if (!t.hasTeacher) continue;
                             texas::TeacherSample ts;
-                            ts.node = t.node;
-                            ts.seq = t.seq;
+                            ts.cardT = t.cardT;
+                            ts.actT = t.actT;
+                            for (const auto& a : t.actions) ts.legalMask[a.slot] = 1.0f;
                             ts.q = t.teacherQ;
-                            ts.rangeEq = t.rangeEq;
                             ts.actions = t.actions;
                             replay[0].push_back(std::move(ts));
                             while (static_cast<int>(replay[0].size()) > teacherReplay * 2) {
@@ -1696,9 +1572,8 @@ int cmdTrain(int argc, char** argv) {
                         if (!hasBatch[s]) continue;
                         for (const texas::Transition& t : tr[s]) {
                             texas::CriticSample cs;
-                            cs.node = t.node;
-                            cs.seq = t.seq;
-                            cs.extra = t.extra;
+                            cs.cardT = t.cardT;
+                            cs.actT = t.actT;
                             cs.ret = t.ret;
                             criticMemory[s].push_back(std::move(cs));
                             while (static_cast<int>(criticMemory[s].size()) > criticReplay) {
@@ -1717,9 +1592,8 @@ int cmdTrain(int argc, char** argv) {
                     if (criticReplay > 0) {
                         for (const texas::Transition& t : tr[s]) {
                             texas::CriticSample cs;
-                            cs.node = t.node;
-                            cs.seq = t.seq;
-                            cs.extra = t.extra;
+                            cs.cardT = t.cardT;
+                            cs.actT = t.actT;
                             cs.ret = t.ret;
                             criticMemory[s].push_back(std::move(cs));
                             while (static_cast<int>(criticMemory[s].size()) > criticReplay) {
@@ -1734,10 +1608,10 @@ int cmdTrain(int argc, char** argv) {
                         for (const texas::Transition& t : tr[s]) {
                             if (!t.hasTeacher) continue;
                             texas::TeacherSample ts;
-                            ts.node = t.node;
-                            ts.seq = t.seq;
+                            ts.cardT = t.cardT;
+                            ts.actT = t.actT;
+                            for (const auto& a : t.actions) ts.legalMask[a.slot] = 1.0f;
                             ts.q = t.teacherQ;
-                            ts.rangeEq = t.rangeEq;
                             ts.actions = t.actions;
                             replay[s].push_back(std::move(ts));
                             while (static_cast<int>(replay[s].size()) > teacherReplay) {
@@ -2096,17 +1970,11 @@ int cmdEval(int argc, char** argv) {
     const int policySearch = argInt(argc, argv, "--policy-search", 0);
 
     // 网络尺寸必须与检查点一致；评估大网络时要显式传 --hidden/--lstm。
-    // ahNet 检查点（R63 AlphaHoldem 表征）评估时要显式传 --ah-net。
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
-    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
-    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
-    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::Actor actors[2];
     texas::nn::Critic critics[2];
     for (int s = 0; s < 2; ++s) {
@@ -2223,24 +2091,14 @@ int cmdMatch(int argc, char** argv) {
     // AlphaHoldem 表征（B 侧默认沿用 A；--b-ah-net 显式覆盖）。
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
-    // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
-    // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
-    // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::ModelConfig mcB = mc;
     mcB.hidden = argInt(argc, argv, "--b-hidden", static_cast<int>(mc.hidden));
-    mcB.lstmHidden = argInt(argc, argv, "--b-lstm", static_cast<int>(mc.lstmHidden));
-    // B 侧同样可以有不同的 conv 宽度（--b-ah-net + 不同通道数）。
     mcB.convWidth1 = argInt(argc, argv, "--b-conv-w1", static_cast<int>(mc.convWidth1));
     mcB.convWidth2 = argInt(argc, argv, "--b-conv-w2", static_cast<int>(mc.convWidth2));
     mcB.convWidth3 = argInt(argc, argv, "--b-conv-w3", static_cast<int>(mc.convWidth3));
-    // B 侧默认 LSTM（对照组通常是旧检查点）；--b-ah-net 显式开。A 侧的
-    // --ah-net 不得外溢，否则 B 装不上旧权重（04:09 闸门确认 H2H 空跑的根因）。
-    mcB.ahNet = hasFlag(argc, argv, "--b-ah-net");
     texas::nn::Actor a[2], b[2];
     texas::nn::Critic ca[2], cb[2];
     for (int s = 0; s < 2; ++s) {
@@ -2376,7 +2234,6 @@ int cmdSoup(int argc, char** argv) {
 
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
@@ -2497,26 +2354,17 @@ void probeOne(const texas::nn::Actor& actor, const char* label, const texas::HUS
         return;
     }
     const int64_t B = 1;
-    torch::Tensor nodeT = torch::zeros({B, texas::kNodeInput}, torch::kFloat32);
-    torch::Tensor seqT = torch::zeros({B, texas::kHistSteps, texas::kHistDim}, torch::kFloat32);
-    torch::Tensor featT = torch::zeros({n, texas::kActionInput}, torch::kFloat32);
-    torch::Tensor sampleT = torch::zeros({n}, torch::kLong);
-    torch::Tensor idT = torch::zeros({n}, torch::kLong);
+    torch::Tensor cardT = torch::zeros({B, texas::kCardTensor}, torch::kFloat32);
+    torch::Tensor actT = torch::zeros({B, texas::kActTensor}, torch::kFloat32);
+    torch::Tensor legalMask = torch::zeros({B, texas::kNumActions}, torch::kFloat32);
+    texas::encodeAhTensors(st, cardT.data_ptr<float>(), actT.data_ptr<float>(),
+                           legalMask.data_ptr<float>());
 
     texas::Obs obs;
     texas::encodeObservation(st, obs, 256);
-    std::copy(obs.node.begin(), obs.node.end(), nodeT.data_ptr<float>());
-    std::copy(obs.seq.begin(), obs.seq.end(), seqT.data_ptr<float>());
-    for (int i = 0; i < n; ++i) {
-        std::array<float, texas::kActionInput> af;
-        texas::encodeActionFeature(st, lm[i], af);
-        std::copy(af.begin(), af.end(), featT.data_ptr<float>() + i * texas::kActionInput);
-        sampleT.data_ptr<int64_t>()[i] = 0;
-        idT.data_ptr<int64_t>()[i] = lm[i].slot;
-    }
 
     torch::NoGradGuard ng;
-    torch::Tensor logits = actor->forward(nodeT, seqT, featT, sampleT, idT);
+    torch::Tensor logits = actor->forwardAh(cardT, actT, legalMask);
     const float* lp = logits.data_ptr<float>();
     float probs[texas::kNumActions];
     texas::ppo::maskedSoftmax(lp, texas::kNumActions, probs);
@@ -2755,7 +2603,6 @@ int cmdCritFit(int argc, char** argv) {
     const std::string resumeDir = argStr(argc, argv, "--resume", "");
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
@@ -2805,18 +2652,16 @@ int cmdCritFit(int argc, char** argv) {
     const int64_t nTrain = std::max<int64_t>(8, (N * 8) / 10);
     torch::Tensor trIdx = perm.slice(0, 0, nTrain);
     torch::Tensor teIdx = perm.slice(0, nTrain, N);
-    torch::Tensor nodeTr = b.node.index_select(0, trIdx);
-    torch::Tensor seqTr = b.seq.index_select(0, trIdx);
-    torch::Tensor extraTr = b.extra.index_select(0, trIdx);
+    torch::Tensor cardTr = b.cardT.index_select(0, trIdx);
+    torch::Tensor actTr = b.actT.index_select(0, trIdx);
     torch::Tensor retTr = b.ret.index_select(0, trIdx);
-    torch::Tensor nodeTe = b.node.index_select(0, teIdx);
-    torch::Tensor seqTe = b.seq.index_select(0, teIdx);
-    torch::Tensor extraTe = b.extra.index_select(0, teIdx);
+    torch::Tensor cardTe = b.cardT.index_select(0, teIdx);
+    torch::Tensor actTe = b.actT.index_select(0, teIdx);
     torch::Tensor retTe = b.ret.index_select(0, teIdx);
     // step 0：先量一下"未拟合前"的留出集表现，这才是线上 critic 的真实水平。
     {
         torch::NoGradGuard ng;
-        auto vTe = models.critic[0]->forward(nodeTe, seqTe, extraTe).squeeze(-1);
+        auto vTe = models.critic[0]->forwardAh(cardTe, actTe).squeeze(-1);
         const double rmseTe = std::sqrt((vTe - retTe).pow(2).mean().item<double>());
         auto rc = retTe - retTe.mean();
         auto vc = vTe - vTe.mean();
@@ -2828,14 +2673,14 @@ int cmdCritFit(int argc, char** argv) {
     }
     for (int it = 1; it <= steps; ++it) {
         opt.zero_grad();
-        auto v = models.critic[0]->forward(nodeTr, seqTr, extraTr).squeeze(-1);
+        auto v = models.critic[0]->forwardAh(cardTr, actTr).squeeze(-1);
         auto loss = 0.5 * (v - retTr).pow(2).mean();
         loss.backward();
         torch::nn::utils::clip_grad_norm_(models.critic[0]->parameters(), 5.0);
         opt.step();
         if (it % 100 == 0) {
             torch::NoGradGuard ng;
-            auto vTe = models.critic[0]->forward(nodeTe, seqTe, extraTe).squeeze(-1);
+            auto vTe = models.critic[0]->forwardAh(cardTe, actTe).squeeze(-1);
             const double rmseTe =
                 std::sqrt(2.0 * 0.5 * (vTe - retTe).pow(2).mean().item<double>());
             auto rc = retTe - retTe.mean();
@@ -2862,15 +2707,9 @@ int cmdPolicyStats(int argc, char** argv) {
     const int seed = argInt(argc, argv, "--seed", 20240518);
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
-    mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
-    mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
-    mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    // R65：ahNet 检查点必须显式声明，否则 loadActors 会按 LSTM 形状装载失败。
-    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
@@ -4379,7 +4218,6 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
     }
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
@@ -4402,24 +4240,13 @@ int cmdSlumbotPolicyEval(int argc, char** argv) {
                            float* probs, float rangeEq) {
         const int seat = st.toAct;
         torch::NoGradGuard ng;
-        torch::Tensor nodeT = torch::zeros({1, texas::kNodeInput}, torch::kFloat32);
-        torch::Tensor seqT =
-            torch::zeros({1, texas::kHistSteps, texas::kHistDim}, torch::kFloat32);
-        torch::Tensor featT = torch::zeros({n, texas::kActionInput}, torch::kFloat32);
-        torch::Tensor sampleT = torch::zeros({n}, torch::kLong);
-        torch::Tensor idT = torch::zeros({n}, torch::kLong);
-        texas::Obs obs;
-        texas::encodeObservation(st, obs, 24);
-        std::copy(obs.node.begin(), obs.node.end(), nodeT.data_ptr<float>());
-        std::copy(obs.seq.begin(), obs.seq.end(), seqT.data_ptr<float>());
-        for (int i = 0; i < n; ++i) {
-            std::array<float, texas::kActionInput> af;
-            texas::encodeActionFeature(st, lm[i], af);
-            std::copy(af.begin(), af.end(), featT.data_ptr<float>() + i * texas::kActionInput);
-            idT.data_ptr<int64_t>()[i] = lm[i].slot;
-        }
-        torch::Tensor rqT = torch::full({1}, rangeEq, torch::kFloat32);
-        torch::Tensor logits = actors[seat]->forward(nodeT, seqT, featT, sampleT, idT, rqT);
+        torch::Tensor cardT = torch::zeros({1, texas::kCardTensor}, torch::kFloat32);
+        torch::Tensor actT = torch::zeros({1, texas::kActTensor}, torch::kFloat32);
+        torch::Tensor legalMask = torch::zeros({1, texas::kNumActions}, torch::kFloat32);
+        texas::encodeAhTensors(st, cardT.data_ptr<float>(), actT.data_ptr<float>(),
+                               legalMask.data_ptr<float>());
+        (void)rangeEq;
+        torch::Tensor logits = actors[seat]->forwardAh(cardT, actT, legalMask);
         const float* lp = logits.data_ptr<float>();
         float scaled[texas::kNumActions];
         for (int i = 0; i < texas::kNumActions; ++i) {
@@ -4842,7 +4669,6 @@ int cmdShowdown(int argc, char** argv) {
     texas::EvalTeam team;
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
@@ -5508,20 +5334,13 @@ int cmdSlumbotFit(int argc, char** argv) {
                     const int n = texas::legalMoves(st, lm);
                     if (n > 0) {
                         texas::Transition tr;
-                        texas::Obs obs;
-                        texas::encodeObservation(
-                            st, obs, float(texas::perfectEquity(st, botSeat, 24)));
-                        tr.node = obs.node;
-                        tr.seq = obs.seq;
-                        tr.extra = obs.extra;
-                        tr.actions.resize(static_cast<size_t>(n));
-                        for (int k = 0; k < n; ++k) {
-                            tr.actions[static_cast<size_t>(k)].slot = lm[k].slot;
-                            tr.actions[static_cast<size_t>(k)].mv = lm[k].mv;
-                            tr.actions[static_cast<size_t>(k)].hi = lm[k].toHi;
-                            texas::encodeActionFeature(st, lm[k],
-                                                       tr.actions[static_cast<size_t>(k)].feat);
+                        float maskArr[texas::kNumActions] = {};
+                        texas::encodeAhTensors(st, tr.cardT.data(), tr.actT.data(), maskArr);
+                        uint16_t lmBits = 0;
+                        for (int a = 0; a < texas::kNumActions; ++a) {
+                            if (maskArr[a] > 0.5f) lmBits |= uint16_t(1u << a);
                         }
+                        tr.legalMask = lmBits;
                         // 标签：把实际金额映回尺寸带（顶到全下就算 all-in）。
                         int label = texas::kSlotAllIn;
                         if (m.kind == texas::MK_FOLD) {
@@ -5560,7 +5379,6 @@ int cmdSlumbotFit(int argc, char** argv) {
     // ---- 2. 建网络（可从 --resume 热启动）----
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
@@ -5578,34 +5396,24 @@ int cmdSlumbotFit(int argc, char** argv) {
 
     auto buildBatch = [](const std::vector<texas::Transition>& src, size_t lo, size_t hi) {
         const int64_t B = static_cast<int64_t>(hi - lo);
-        int64_t L = 0;
-        for (size_t i = lo; i < hi; ++i) L += static_cast<int64_t>(src[i].actions.size());
-        torch::Tensor node = torch::empty({B, texas::kNodeInput}, torch::kFloat32);
-        torch::Tensor seq = torch::empty({B, texas::kHistSteps, texas::kHistDim}, torch::kFloat32);
-        torch::Tensor feat = torch::empty({L, texas::kActionInput}, torch::kFloat32);
-        torch::Tensor sample = torch::empty({L}, torch::kLong);
-        torch::Tensor id = torch::empty({L}, torch::kLong);
+        torch::Tensor card = torch::empty({B, texas::kCardTensor}, torch::kFloat32);
+        torch::Tensor act = torch::empty({B, texas::kActTensor}, torch::kFloat32);
+        torch::Tensor mask = torch::zeros({B, texas::kNumActions}, torch::kFloat32);
         torch::Tensor label = torch::empty({B}, torch::kLong);
-        float* pNode = node.data_ptr<float>();
-        float* pSeq = seq.data_ptr<float>();
-        float* pFeat = feat.data_ptr<float>();
-        int64_t* pSample = sample.data_ptr<int64_t>();
-        int64_t* pId = id.data_ptr<int64_t>();
+        float* pCard = card.data_ptr<float>();
+        float* pAct = act.data_ptr<float>();
+        float* pMask = mask.data_ptr<float>();
         int64_t* pLabel = label.data_ptr<int64_t>();
-        int64_t off = 0;
         for (int64_t i = 0; i < B; ++i) {
             const texas::Transition& t = src[lo + static_cast<size_t>(i)];
-            std::copy(t.node.begin(), t.node.end(), pNode + i * texas::kNodeInput);
-            std::copy(t.seq.begin(), t.seq.end(), pSeq + i * texas::kSeqInput);
-            pLabel[i] = t.action;
-            for (const texas::ActionOption& a : t.actions) {
-                std::copy(a.feat.begin(), a.feat.end(), pFeat + off * texas::kActionInput);
-                pSample[off] = i;
-                pId[off] = a.slot;
-                ++off;
+            std::copy(t.cardT.begin(), t.cardT.end(), pCard + i * texas::kCardTensor);
+            std::copy(t.actT.begin(), t.actT.end(), pAct + i * texas::kActTensor);
+            for (int a = 0; a < texas::kNumActions; ++a) {
+                pMask[i * texas::kNumActions + a] = ((t.legalMask >> a) & 1u) ? 1.0f : 0.0f;
             }
+            pLabel[i] = t.action;
         }
-        return std::make_tuple(node, seq, feat, sample, id, label);
+        return std::make_tuple(card, act, mask, label);
     };
 
     auto accuracy = [&](texas::nn::Actor& actor, const std::vector<texas::Transition>& data) {
@@ -5614,8 +5422,8 @@ int cmdSlumbotFit(int argc, char** argv) {
         torch::NoGradGuard ng;
         for (size_t lo = 0; lo < data.size(); lo += 512) {
             const size_t hi = std::min(data.size(), lo + 512);
-            auto [node, seq, feat, sample, id, label] = buildBatch(data, lo, hi);
-            torch::Tensor logits = actor->forward(node, seq, feat, sample, id);
+            auto [card, act, mask, label] = buildBatch(data, lo, hi);
+            torch::Tensor logits = actor->forwardAh(card, act, mask);
             torch::Tensor pred = logits.argmax(1);
             right += int((pred == label).sum().item<int64_t>());
         }
@@ -5630,8 +5438,8 @@ int cmdSlumbotFit(int argc, char** argv) {
         torch::NoGradGuard ng;
         for (size_t lo = 0; lo < data.size(); lo += 512) {
             const size_t hi = std::min(data.size(), lo + 512);
-            auto [node, seq, feat, sample, id, label] = buildBatch(data, lo, hi);
-            torch::Tensor pred = actor->forward(node, seq, feat, sample, id).argmax(1);
+            auto [card, act, mask, label] = buildBatch(data, lo, hi);
+            torch::Tensor pred = actor->forwardAh(card, act, mask).argmax(1);
             const int64_t* lp = label.data_ptr<int64_t>();
             const int64_t* pp = pred.data_ptr<int64_t>();
             for (int64_t i = 0; i < static_cast<int64_t>(hi - lo); ++i) {
@@ -5708,8 +5516,8 @@ int cmdSlumbotFit(int argc, char** argv) {
                 std::vector<texas::Transition> batch;
                 batch.reserve(hi - lo);
                 for (size_t i = lo; i < hi; ++i) batch.push_back(data[order[i]]);
-                auto [node, seq, feat, sample, id, label] = buildBatch(batch, 0, batch.size());
-                torch::Tensor logits = actors[s]->forward(node, seq, feat, sample, id);
+                auto [card, act, mask, label] = buildBatch(batch, 0, batch.size());
+                torch::Tensor logits = actors[s]->forwardAh(card, act, mask);
                 torch::Tensor lsm = torch::log_softmax(logits, 1);
                 torch::Tensor nll = -lsm.gather(1, label.view({-1, 1})).squeeze(1);
                 torch::Tensor loss = (cwPower > 0.0) ? (nll * classW.gather(0, label)).mean()
@@ -5731,8 +5539,8 @@ int cmdSlumbotFit(int argc, char** argv) {
                     const auto& hd = holdSet[s];
                     for (size_t lo = 0; lo < hd.size(); lo += 512) {
                         const size_t hi = std::min(hd.size(), lo + 512);
-                        auto [node, seq, feat, sample, id, label] = buildBatch(hd, lo, hi);
-                        torch::Tensor pred = actors[s]->forward(node, seq, feat, sample, id).argmax(1);
+                        auto [card, act, mask, label] = buildBatch(hd, lo, hi);
+                        torch::Tensor pred = actors[s]->forwardAh(card, act, mask).argmax(1);
                         const int64_t* lp = label.data_ptr<int64_t>();
                         const int64_t* pp = pred.data_ptr<int64_t>();
                         for (int64_t i = 0; i < static_cast<int64_t>(hi - lo); ++i) {
@@ -5837,14 +5645,12 @@ int cmdSlumbot(int argc, char** argv) {
 
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
     mc.convWidth1 = argInt(argc, argv, "--conv-w1", 16);
     mc.convWidth2 = argInt(argc, argv, "--conv-w2", 32);
     mc.convWidth3 = argInt(argc, argv, "--conv-w3", 64);
-    mc.ahNet = hasFlag(argc, argv, "--ah-net");
     texas::nn::Actor actors[2];
     for (int s = 0; s < 2; ++s) {
         actors[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
@@ -6320,12 +6126,7 @@ void makeDistillSample(const texas::HUState& s, const texas::RegretTable& tab, i
                        int raiseCap, texas::TeacherSample& ts, int recall = 0, int slim = 0) {
     float target[texas::kNumActions] = {};
     texas::abstractToSlots(s, tab, buckets, raiseCap, target, recall, slim);
-    texas::Obs obs;
-    const float eq = static_cast<float>(texas::perfectEquity(s, s.toAct, 24));
-    texas::encodeObservation(s, obs, eq);
-    ts.node = obs.node;
-    ts.seq = obs.seq;
-    ts.rangeEq = 0.5f;  // 与部署 --range-eq 0（policyMove 默认 0.5）对齐
+    texas::encodeAhTensors(s, ts.cardT.data(), ts.actT.data(), ts.legalMask.data());
     for (int i = 0; i < texas::kNumActions; ++i) ts.q[i] = 0.0f;
     texas::LegalMove lm[texas::kNumActions];
     const int m = texas::legalMoves(s, lm);
@@ -6400,26 +6201,16 @@ FidelityResult measureFidelitySeat(texas::nn::Actor& actor,
         for (const texas::TeacherSample& ts : samples) {
             const int64_t L = static_cast<int64_t>(ts.actions.size());
             if (L <= 0) continue;
-            torch::Tensor nodeT = torch::from_blob(
-                const_cast<float*>(ts.node.data()), {1, texas::kNodeInput}, f32).clone();
-            torch::Tensor seqT = torch::from_blob(
-                const_cast<float*>(ts.seq.data()), {1, texas::kHistSteps, texas::kHistDim}, f32)
-                .clone();
-            torch::Tensor featT = torch::zeros({L, texas::kActionInput}, f32);
-            torch::Tensor sampleT = torch::zeros({L}, torch::kLong);
-            torch::Tensor idT = torch::zeros({L}, torch::kLong);
-            float* pf = featT.data_ptr<float>();
-            int64_t* pid = idT.data_ptr<int64_t>();
-            for (int64_t j = 0; j < L; ++j) {
-                std::copy(ts.actions[j].feat.begin(), ts.actions[j].feat.end(),
-                          pf + j * texas::kActionInput);
-                pid[j] = ts.actions[j].slot;
-            }
-            torch::Tensor rqT = torch::tensor({ts.rangeEq}, f32);
+            torch::Tensor cardT = torch::from_blob(
+                const_cast<float*>(ts.cardT.data()), {1, texas::kCardTensor}, f32).clone();
+            torch::Tensor actT = torch::from_blob(
+                const_cast<float*>(ts.actT.data()), {1, texas::kActTensor}, f32).clone();
+            torch::Tensor maskT = torch::from_blob(
+                const_cast<float*>(ts.legalMask.data()), {1, texas::kNumActions}, f32).clone();
             torch::Tensor logits;
             {
                 torch::NoGradGuard ng;
-                logits = actor->forward(nodeT, seqT, featT, sampleT, idT, rqT);
+                logits = actor->forwardAh(cardT, actT, maskT);
             }
             float probs[texas::kNumActions] = {};
             texas::ppo::maskedSoftmax(logits.data_ptr<float>(), texas::kNumActions, probs);
@@ -6536,7 +6327,6 @@ int cmdBlueprintDistill(int argc, char** argv) {
     }
     texas::nn::ModelConfig mc;
     mc.hidden = argInt(argc, argv, "--hidden", 256);
-    mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
     // R70：ahNet 检查点的 conv 通道数必须与训练时一致，否则 Conv2d 权重
     // 形状不符、加载失败。8.6M 论文网络需要 --conv-w1 96 --conv-w2 192
     // --conv-w3 384；之前只有 train / policy-stats 解析这三个开关。
@@ -6561,9 +6351,6 @@ int cmdBlueprintDistill(int argc, char** argv) {
         };
         for (int s = 0; s < 2; ++s) {
             shrink(actors[s]->head);
-            shrink(actors[s]->auxAct2);
-            shrink(actors[s]->oppAct2);
-            shrink(actors[s]->rngAct2);
         }
         std::printf("  输出末层 logit 尺度 × %.3f（保留全部特征层）\n", logitScale);
     }
@@ -6696,7 +6483,6 @@ int cmdBlueprintEval(int argc, char** argv) {
         // 蒸馏后 actor 的保真复核（不需要训练，只看留出一致率/KL）。
         texas::nn::ModelConfig mc;
         mc.hidden = argInt(argc, argv, "--hidden", 256);
-        mc.lstmHidden = argInt(argc, argv, "--lstm", 128);
         texas::nn::Actor actors[2];
         for (int s = 0; s < 2; ++s)
             actors[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));

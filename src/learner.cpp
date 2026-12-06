@@ -309,9 +309,9 @@ ppo::Stats Learner::update(BatchTensors& batch) {
     }
     const BatchTensors& B = *batchPtr;
 
-    const bool ahFast = actor->config.ahNet && B.cardT.defined() && B.actT.defined() &&
-                        B.legalMask.defined();
-    const int64_t N = ahFast ? B.cardT.size(0) : (B.node.defined() ? B.node.size(0) : 0);
+    const int64_t N = (B.cardT.defined() && B.actT.defined() && B.legalMask.defined())
+                          ? B.cardT.size(0)
+                          : 0;
     ppo::Stats stats;
     if (N == 0) return stats;
 
@@ -348,7 +348,7 @@ ppo::Stats Learner::update(BatchTensors& batch) {
 
     for (int epoch = 0; epoch < config.epochs; ++epoch) {
         torch::Tensor indices = torch::randperm(
-            N, torch::TensorOptions().dtype(torch::kLong).device(ahFast ? device : torch::kCPU));
+            N, torch::TensorOptions().dtype(torch::kLong).device(device));
         Acc epochKLAcc;
         int epochSamples = 0;
 
@@ -356,8 +356,7 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             const int64_t start = b * mbSize;
             const int64_t end = std::min(start + mbSize, N);
             const int64_t curB = end - start;
-            torch::Tensor mbIdx =
-                ahFast ? indices.slice(0, start, end) : indices.slice(0, start, end).to(device);
+            torch::Tensor mbIdx = indices.slice(0, start, end);
 
             torch::Tensor actMb = B.actions.index_select(0, mbIdx);
             torch::Tensor oldLogpMb = B.oldLogp.index_select(0, mbIdx);
@@ -365,48 +364,10 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor retMb = B.ret.index_select(0, mbIdx);
             torch::Tensor cardMb = B.cardT.index_select(0, mbIdx);
             torch::Tensor actTMb = B.actT.index_select(0, mbIdx);
+            torch::Tensor maskMb = B.legalMask.index_select(0, mbIdx);
 
             // ---- actor ----
-            torch::Tensor logits;
-            torch::Tensor eqHat;
-            torch::Tensor oppHat;
-            torch::Tensor nodeMb, seqMb, extraMb, rangeEqMb, actFeatMb, actSampleMb, actIdMb;
-            if (ahFast) {
-                // R70 快速路径：全在设备上切片，零 CPU lookup / nonzero 往返。
-                torch::Tensor maskMb = B.legalMask.index_select(0, mbIdx);
-                logits = actor->forwardAh(cardMb, actTMb, maskMb);
-            } else {
-                nodeMb = B.node.index_select(0, mbIdx);
-                seqMb = B.seq.index_select(0, mbIdx);
-                extraMb = B.extra.index_select(0, mbIdx);
-                rangeEqMb = B.rangeEq.index_select(0, mbIdx);
-                // 动作特征表是 CPU 的线性映射表：索引必须在 CPU 上算，否则会变成
-                // "CPU 张量 + MPS 索引" 的混合 dispatch（MPS 后端直接抛异常）。
-                torch::Tensor lookup =
-                    torch::full({N}, -1, torch::TensorOptions().dtype(torch::kLong));
-                lookup.index_put_(
-                    {mbIdx.cpu()}, torch::arange(curB, torch::TensorOptions().dtype(torch::kLong)));
-                torch::Tensor mapped = lookup.index_select(0, B.actSample.cpu());
-                torch::Tensor mask = mapped >= 0;
-                torch::Tensor actIdx = mask.nonzero().squeeze(-1);
-                if (actIdx.numel() == 0) continue;
-
-                torch::Tensor actIdxDev = actIdx.to(device);
-                actFeatMb = B.actFeat.index_select(0, actIdxDev);
-                actSampleMb = mapped.index_select(0, actIdx).to(device);
-                actIdMb = B.actId.index_select(0, actIdxDev);
-
-                if (actor->config.ahNet) {
-                    logits = actor->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                            rangeEqMb, cardMb, actTMb);
-                } else {
-                    auto auxOut = actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                                    rangeEqMb, cardMb, actTMb);
-                    logits = auxOut.logits;
-                    eqHat = auxOut.eqHat;
-                    oppHat = auxOut.oppHat;
-                }
-            }
+            torch::Tensor logits = actor->forwardAh(cardMb, actTMb, maskMb);
             torch::Tensor logProbs = torch::log_softmax(logits, 1);
             torch::Tensor probs = torch::softmax(logits, 1);
             torch::Tensor curLogp = logProbs.gather(1, actMb.unsqueeze(1)).squeeze(1);
@@ -447,15 +408,18 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                 torch::Tensor aLogits;
                 {
                     torch::NoGradGuard ng;
-                    aLogits = (*anchor)->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                                 rangeEqMb);
+                    aLogits = (*anchor)->forwardAh(cardMb, actTMb, maskMb);
                 }
                 torch::Tensor aLogp = torch::log_softmax(aLogits, 1);
                 torch::Tensor kl = (probs.detach() * (logProbs - aLogp)).sum(1);
-                torch::Tensor pot =
-                    nodeMb.select(1, kHoleDim + kBoardDim) * float(kStartingStack);
-                torch::Tensor mask = (pot < config.anchorMaxPot).to(torch::kFloat32);
-                torch::Tensor klLoss = (kl * mask).sum() / mask.sum().clamp_min(1.0f);
+                torch::Tensor klLoss = kl.mean();
+                if (B.node.defined()) {
+                    torch::Tensor pot =
+                        B.node.index_select(0, mbIdx).select(1, kHoleDim + kBoardDim) *
+                        float(kStartingStack);
+                    torch::Tensor mask = (pot < config.anchorMaxPot).to(torch::kFloat32);
+                    klLoss = (kl * mask).sum() / mask.sum().clamp_min(1.0f);
+                }
                 actorLoss = actorLoss + config.anchorCoef * klLoss;
             }
 
@@ -472,47 +436,10 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                 }
             }
 
-            // ---- 范围胜率辅助头 ----
-            // 目标 = 开天眼真实胜率（B.auxLabel，取自观测 extra[0]）。
-            // 只用不完全信息回归它，逼 actor 的共享表示学"对手范围有多强"。
-            // 残差支路用的是 detach 的 eqHat，所以策略梯度不会反向污染校准。
-            if (config.auxEquityCoef > 0.0f && eqHat.defined()) {
-                torch::Tensor auxReal = B.auxLabel.index_select(0, mbIdx).to(device);
-                torch::Tensor diff = eqHat - auxReal;
-                torch::Tensor auxLoss = diff.pow(2).mean();
-                actorLoss = actorLoss + config.auxEquityCoef * auxLoss;
-                auxAcc.add(auxLoss, config.auxEquityCoef * double(curB));
-                auxMaeAcc.add(diff.abs().mean(), double(curB));
-                auxPredAcc.add(eqHat.mean(), double(curB));
-                auxLabAcc.add(auxReal.mean(), double(curB));
-            }
-
-            // ---- 对手建模头 ----
-            // 目标 = 对手当前牌力百分位。与上面的"我的胜率"互补：这里学的是
-            // 对手范围本身（行动序列 -> 对手有多强），残差支路再把它接进动作
-            // 打分。外部赤字集中在翻后大池的"能不能继续"，正是这个量的用途。
-            if (config.oppModelCoef > 0.0f && oppHat.defined()) {
-                torch::Tensor oppReal = B.oppLabel.index_select(0, mbIdx).to(device);
-                torch::Tensor odiff = oppHat - oppReal;
-                torch::Tensor oppLoss = odiff.pow(2).mean();
-                actorLoss = actorLoss + config.oppModelCoef * oppLoss;
-                oppAcc.add(oppLoss, config.oppModelCoef * double(curB));
-                oppMaeAcc.add(odiff.abs().mean(), double(curB));
-                oppPredAcc.add(oppHat.mean(), double(curB));
-                oppLabAcc.add(oppReal.mean(), double(curB));
-            }
-
-            // ---- 脚本教师蒸馏 ----
-            // Q 是"同一副牌、只换我们的动作"的分支续演结果，所以动作间差异
-            // 不含发牌方差。softmax(Q/T) 作为目标分布，交叉熵只灌 actor，
-            // 不进 PPO 优势（避免教师偏差污染价值基线）。
             if (config.teacherCoef > 0.0f && B.teacherValid.numel() > 0) {
                 torch::Tensor valid = B.teacherValid.index_select(0, mbIdx).to(device);
                 const float nValid = valid.sum().item<float>();
                 if (nValid > 0.5f) {
-                    // 逐状态标准化：动作选择只取决于同一局面内 Q 的相对大小，
-                    // 绝对筹码尺度只会把每个目标都压成"接近均匀"。用合法动作的
-                    // 标准差归一后，温度才是一个有意义的旋钮。
                     torch::Tensor legalMask = logits.detach() > -1e8f;
                     torch::Tensor legalF = legalMask.to(torch::kFloat32);
                     torch::Tensor cnt = legalF.sum(1, /*keepdim=*/true).clamp_min(1.0f);
@@ -522,7 +449,6 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                     torch::Tensor scale =
                         (centered.pow(2).sum(1, /*keepdim=*/true) / cnt).sqrt().clamp_min(1e-3f);
                     torch::Tensor tq = centered / scale / config.teacherTemp;
-                    // 非法 slot 的 Q 无意义，按 logits 的掩码一起抹掉。
                     tq = tq.masked_fill(~legalMask, -1e9f);
                     torch::Tensor tlog = torch::log_softmax(tq, 1);
                     torch::Tensor tprob = torch::exp(tlog);
@@ -539,20 +465,14 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             actorOpt->zero_grad();
             actorLoss.backward();
             if (device.type() == torch::kCPU) {
-                if (device.type() == torch::kCPU) {
                 torch::nn::utils::clip_grad_norm_(actor->parameters(), config.maxGradNorm);
-            } else {
-                clipGradNormOn(actor->parameters(), config.maxGradNorm);
-            }
             } else {
                 clipGradNormOn(actor->parameters(), config.maxGradNorm);
             }
             actorOpt->step();
 
             // ---- critic ----
-            torch::Tensor values =
-                ahFast ? critic->forwardAh(cardMb, actTMb).squeeze(-1)
-                       : critic->forward(nodeMb, seqMb, extraMb, cardMb, actTMb).squeeze(-1);
+            torch::Tensor values = critic->forwardAh(cardMb, actTMb).squeeze(-1);
             // R63 P0-2：价值目标截断（论文 L^tcv，δ2/δ3 = 双方已投入）。
             torch::Tensor vTarget = retMb;
             if (config.valueClip) {
@@ -596,17 +516,9 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                 const int64_t end = std::min(start + mbSize, N);
                 torch::Tensor mbIdx = perm.slice(0, start, end);
                 torch::Tensor retMb = B.ret.index_select(0, mbIdx);
-                torch::Tensor values =
-                    ahFast
-                        ? critic->forwardAh(B.cardT.index_select(0, mbIdx),
-                                            B.actT.index_select(0, mbIdx))
-                              .squeeze(-1)
-                        : critic->forward(B.node.index_select(0, mbIdx),
-                                          B.seq.index_select(0, mbIdx),
-                                          B.extra.index_select(0, mbIdx),
-                                          B.cardT.index_select(0, mbIdx),
-                                          B.actT.index_select(0, mbIdx))
-                              .squeeze(-1);
+                torch::Tensor values = critic->forwardAh(B.cardT.index_select(0, mbIdx),
+                                                         B.actT.index_select(0, mbIdx))
+                                           .squeeze(-1);
                 torch::Tensor vTarget = retMb;
                 if (config.valueClip) {
                     vTarget = torch::clamp(retMb, -B.contribMe.index_select(0, mbIdx),
@@ -659,9 +571,9 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
     }
     const BatchTensors& B = *batchPtr;
 
-    const bool ahFast = actor->config.ahNet && B.cardT.defined() && B.actT.defined() &&
-                        B.legalMask.defined();
-    const int64_t N = ahFast ? B.cardT.size(0) : (B.node.defined() ? B.node.size(0) : 0);
+    const int64_t N = (B.cardT.defined() && B.actT.defined() && B.legalMask.defined())
+                          ? B.cardT.size(0)
+                          : 0;
     ppo::Stats stats;
     if (N == 0) return stats;
     actor->train();
@@ -692,7 +604,7 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
 
     for (int epoch = 0; epoch < config.epochs; ++epoch) {
         torch::Tensor indices = torch::randperm(
-            N, torch::TensorOptions().dtype(torch::kLong).device(ahFast ? device : torch::kCPU));
+            N, torch::TensorOptions().dtype(torch::kLong).device(device));
         Acc epochKLAcc;
         int epochSamples = 0;
 
@@ -700,51 +612,16 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
             const int64_t start = b * mbSize;
             const int64_t end = std::min(start + mbSize, N);
             const int64_t curB = end - start;
-            torch::Tensor mbIdx =
-                ahFast ? indices.slice(0, start, end) : indices.slice(0, start, end).to(device);
+            torch::Tensor mbIdx = indices.slice(0, start, end);
 
             torch::Tensor actMb = B.actions.index_select(0, mbIdx);
             torch::Tensor oldLogpMb = B.oldLogp.index_select(0, mbIdx);
             torch::Tensor advMb = B.adv.index_select(0, mbIdx);
             torch::Tensor cardMb = B.cardT.index_select(0, mbIdx);
             torch::Tensor actTMb = B.actT.index_select(0, mbIdx);
+            torch::Tensor maskMb = B.legalMask.index_select(0, mbIdx);
 
-            torch::Tensor logits;
-            torch::Tensor eqHat;
-            torch::Tensor oppHat;
-            torch::Tensor nodeMb, seqMb, rangeEqMb, actFeatMb, actSampleMb, actIdMb;
-            if (ahFast) {
-                torch::Tensor maskMb = B.legalMask.index_select(0, mbIdx);
-                logits = actor->forwardAh(cardMb, actTMb, maskMb);
-            } else {
-                nodeMb = B.node.index_select(0, mbIdx);
-                seqMb = B.seq.index_select(0, mbIdx);
-                rangeEqMb = B.rangeEq.index_select(0, mbIdx);
-                torch::Tensor lookup =
-                    torch::full({N}, -1, torch::TensorOptions().dtype(torch::kLong));
-                lookup.index_put_(
-                    {mbIdx.cpu()}, torch::arange(curB, torch::TensorOptions().dtype(torch::kLong)));
-                torch::Tensor mapped = lookup.index_select(0, B.actSample.cpu());
-                torch::Tensor mask = mapped >= 0;
-                torch::Tensor actIdx = mask.nonzero().squeeze(-1);
-                if (actIdx.numel() == 0) continue;
-
-                torch::Tensor actIdxDev = actIdx.to(device);
-                actFeatMb = B.actFeat.index_select(0, actIdxDev);
-                actSampleMb = mapped.index_select(0, actIdx).to(device);
-                actIdMb = B.actId.index_select(0, actIdxDev);
-
-                if (actor->config.ahNet) {
-                    logits = actor->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                            rangeEqMb, cardMb, actTMb);
-                } else {
-                    auto auxOut = actor->forwardAll(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                                    rangeEqMb, cardMb, actTMb);
-                    logits = auxOut.logits;
-                    eqHat = auxOut.eqHat;
-                    oppHat = auxOut.oppHat;
-                }
-            }
+            torch::Tensor logits = actor->forwardAh(cardMb, actTMb, maskMb);
             torch::Tensor logProbs = torch::log_softmax(logits, 1);
             torch::Tensor probs = torch::softmax(logits, 1);
             torch::Tensor curLogp = logProbs.gather(1, actMb.unsqueeze(1)).squeeze(1);
@@ -784,46 +661,19 @@ ppo::Stats Learner::updateActorOnly(BatchTensors& batch) {
                 torch::Tensor aLogits;
                 {
                     torch::NoGradGuard ng;
-                    aLogits = (*anchor)->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                                 rangeEqMb);
+                    aLogits = (*anchor)->forwardAh(cardMb, actTMb, maskMb);
                 }
                 torch::Tensor aLogp = torch::log_softmax(aLogits, 1);
                 torch::Tensor kl = (probs.detach() * (logProbs - aLogp)).sum(1);
-                torch::Tensor pot =
-                    nodeMb.select(1, kHoleDim + kBoardDim) * float(kStartingStack);
-                torch::Tensor mask = (pot < config.anchorMaxPot).to(torch::kFloat32);
-                torch::Tensor klLoss = (kl * mask).sum() / mask.sum().clamp_min(1.0f);
+                torch::Tensor klLoss = kl.mean();
+                if (B.node.defined()) {
+                    torch::Tensor pot =
+                        B.node.index_select(0, mbIdx).select(1, kHoleDim + kBoardDim) *
+                        float(kStartingStack);
+                    torch::Tensor mask = (pot < config.anchorMaxPot).to(torch::kFloat32);
+                    klLoss = (kl * mask).sum() / mask.sum().clamp_min(1.0f);
+                }
                 actorLoss = actorLoss + config.anchorCoef * klLoss;
-            }
-
-            // ---- 范围胜率辅助头 ----
-            // 目标 = 开天眼真实胜率（B.auxLabel，取自观测 extra[0]）。
-            // 只用不完全信息回归它，逼 actor 的共享表示学"对手范围有多强"。
-            // 残差支路用的是 detach 的 eqHat，所以策略梯度不会反向污染校准。
-            if (config.auxEquityCoef > 0.0f && eqHat.defined()) {
-                torch::Tensor auxReal = B.auxLabel.index_select(0, mbIdx).to(device);
-                torch::Tensor diff = eqHat - auxReal;
-                torch::Tensor auxLoss = diff.pow(2).mean();
-                actorLoss = actorLoss + config.auxEquityCoef * auxLoss;
-                auxAcc.add(auxLoss, config.auxEquityCoef * double(curB));
-                auxMaeAcc.add(diff.abs().mean(), double(curB));
-                auxPredAcc.add(eqHat.mean(), double(curB));
-                auxLabAcc.add(auxReal.mean(), double(curB));
-            }
-
-            // ---- 对手建模头 ----
-            // 目标 = 对手当前牌力百分位。与上面的"我的胜率"互补：这里学的是
-            // 对手范围本身（行动序列 -> 对手有多强），残差支路再把它接进动作
-            // 打分。外部赤字集中在翻后大池的"能不能继续"，正是这个量的用途。
-            if (config.oppModelCoef > 0.0f && oppHat.defined()) {
-                torch::Tensor oppReal = B.oppLabel.index_select(0, mbIdx).to(device);
-                torch::Tensor odiff = oppHat - oppReal;
-                torch::Tensor oppLoss = odiff.pow(2).mean();
-                actorLoss = actorLoss + config.oppModelCoef * oppLoss;
-                oppAcc.add(oppLoss, config.oppModelCoef * double(curB));
-                oppMaeAcc.add(odiff.abs().mean(), double(curB));
-                oppPredAcc.add(oppHat.mean(), double(curB));
-                oppLabAcc.add(oppReal.mean(), double(curB));
             }
 
             if (config.teacherCoef > 0.0f && B.teacherValid.numel() > 0) {
@@ -904,8 +754,7 @@ double Learner::updateCriticOnly(BatchTensors& batch, int epochs) {
     }
     const BatchTensors& B = *batchPtr;
 
-    const bool ahFast = critic->config.ahNet && B.cardT.defined() && B.actT.defined();
-    const int64_t N = ahFast ? B.cardT.size(0) : (B.node.defined() ? B.node.size(0) : 0);
+    const int64_t N = (B.cardT.defined() && B.actT.defined()) ? B.cardT.size(0) : 0;
     if (N == 0 || epochs <= 0) return 0.0;
     critic->train();
     const int64_t mbSize = std::min<int64_t>(config.minibatch, N);
@@ -921,12 +770,7 @@ double Learner::updateCriticOnly(BatchTensors& batch, int epochs) {
             torch::Tensor mbIdx = perm.slice(0, start, end);
             torch::Tensor cardMb = B.cardT.index_select(0, mbIdx);
             torch::Tensor actTMb = B.actT.index_select(0, mbIdx);
-            torch::Tensor values =
-                ahFast ? critic->forwardAh(cardMb, actTMb).squeeze(-1)
-                       : critic->forward(B.node.index_select(0, mbIdx),
-                                         B.seq.index_select(0, mbIdx),
-                                         B.extra.index_select(0, mbIdx), cardMb, actTMb)
-                             .squeeze(-1);
+            torch::Tensor values = critic->forwardAh(cardMb, actTMb).squeeze(-1);
             torch::Tensor retMb = B.ret.index_select(0, mbIdx);
             torch::Tensor vTarget = retMb;
             if (config.valueClip) {
@@ -954,43 +798,23 @@ double Learner::distill(const std::deque<TeacherSample>& samples, int steps, flo
     const int64_t B = static_cast<int64_t>(samples.size());
     if (B < 8 || steps <= 0 || coef <= 0.0f) return 0.0;
 
-    size_t L = 0;
-    for (const TeacherSample& s : samples) L += s.actions.size();
-    if (L == 0) return 0.0;
-
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat32);
-    torch::Tensor nodeT = torch::empty({B, kNodeInput}, f32);
-    torch::Tensor seqT = torch::empty({B, kHistSteps, kHistDim}, f32);
+    torch::Tensor cardT = torch::empty({B, kCardTensor}, f32);
+    torch::Tensor actT = torch::empty({B, kActTensor}, f32);
     torch::Tensor qT = torch::zeros({B, kNumActions}, f32);
     torch::Tensor legalT = torch::zeros({B, kNumActions}, f32);
-    torch::Tensor actFeatT = torch::empty({static_cast<int64_t>(L), kActionInput}, f32);
-    torch::Tensor actSampleT = torch::empty({static_cast<int64_t>(L)}, torch::kLong);
-    torch::Tensor actIdT = torch::empty({static_cast<int64_t>(L)}, torch::kLong);
-    torch::Tensor rangeEqT = torch::empty({B}, f32);
 
-    float* pNode = nodeT.data_ptr<float>();
-    float* pSeq = seqT.data_ptr<float>();
+    float* pCard = cardT.data_ptr<float>();
+    float* pAct = actT.data_ptr<float>();
     float* pQ = qT.data_ptr<float>();
     float* pLegal = legalT.data_ptr<float>();
-    float* pFeat = actFeatT.data_ptr<float>();
-    int64_t* pSample = actSampleT.data_ptr<int64_t>();
-    int64_t* pId = actIdT.data_ptr<int64_t>();
-    float* pRq = rangeEqT.data_ptr<float>();
 
-    int64_t off = 0;
     int64_t i = 0;
     for (const TeacherSample& s : samples) {
-        std::copy(s.node.begin(), s.node.end(), pNode + i * kNodeInput);
-        std::copy(s.seq.begin(), s.seq.end(), pSeq + i * kSeqInput);
+        std::copy(s.cardT.begin(), s.cardT.end(), pCard + i * kCardTensor);
+        std::copy(s.actT.begin(), s.actT.end(), pAct + i * kActTensor);
         std::copy(s.q.begin(), s.q.end(), pQ + i * kNumActions);
-        pRq[i] = s.rangeEq;
-        for (const ActionOption& a : s.actions) {
-            std::copy(a.feat.begin(), a.feat.end(), pFeat + off * kActionInput);
-            pSample[off] = i;
-            pId[off] = a.slot;
-            pLegal[i * kNumActions + a.slot] = 1.0f;
-            ++off;
-        }
+        std::copy(s.legalMask.begin(), s.legalMask.end(), pLegal + i * kNumActions);
         ++i;
     }
 
@@ -1009,25 +833,12 @@ double Learner::distill(const std::deque<TeacherSample>& samples, int steps, flo
             const int64_t curB = end - start;
             torch::Tensor mbIdx = perm.slice(0, start, end);
 
-            torch::Tensor nodeMb = nodeT.index_select(0, mbIdx).to(device);
-            torch::Tensor seqMb = seqT.index_select(0, mbIdx).to(device);
-            torch::Tensor lookup = torch::full({B}, -1, torch::TensorOptions().dtype(torch::kLong));
-            lookup.index_put_({mbIdx}, torch::arange(curB, torch::TensorOptions().dtype(torch::kLong)));
-            torch::Tensor mapped = lookup.index_select(0, actSampleT);
-            torch::Tensor mask = mapped >= 0;
-            torch::Tensor actIdx = mask.nonzero().squeeze(-1);
-            if (actIdx.numel() == 0) continue;
-
-            torch::Tensor actFeatMb = actFeatT.index_select(0, actIdx).to(device);
-            torch::Tensor actSampleMb = mapped.index_select(0, actIdx).to(device);
-            torch::Tensor actIdMb = actIdT.index_select(0, actIdx).to(device);
-
-            torch::Tensor rangeEqMb = rangeEqT.index_select(0, mbIdx).to(device);
-            torch::Tensor logits = actor->forward(nodeMb, seqMb, actFeatMb, actSampleMb, actIdMb,
-                                                  rangeEqMb);
+            torch::Tensor cardMb = cardT.index_select(0, mbIdx).to(device);
+            torch::Tensor actTMb = actT.index_select(0, mbIdx).to(device);
+            torch::Tensor legalF = legalT.index_select(0, mbIdx).to(device);
+            torch::Tensor logits = actor->forwardAh(cardMb, actTMb, legalF);
             torch::Tensor logProbs = torch::log_softmax(logits, 1);
 
-            torch::Tensor legalF = legalT.index_select(0, mbIdx).to(device);
             torch::Tensor raw = qT.index_select(0, mbIdx).to(device);
             torch::Tensor ce;
             if (qIsTarget) {
@@ -1072,20 +883,17 @@ double Learner::updateCriticReplay(const std::deque<CriticSample>& samples, int 
     if (B < 8 || epochs <= 0) return 0.0;
 
     const auto f32 = torch::TensorOptions().dtype(torch::kFloat32);
-    torch::Tensor nodeT = torch::empty({B, kNodeInput}, f32);
-    torch::Tensor seqT = torch::empty({B, kHistSteps, kHistDim}, f32);
-    torch::Tensor extraT = torch::empty({B, kExtraInput}, f32);
+    torch::Tensor cardT = torch::empty({B, kCardTensor}, f32);
+    torch::Tensor actT = torch::empty({B, kActTensor}, f32);
     torch::Tensor retT = torch::empty({B}, f32);
 
-    float* pNode = nodeT.data_ptr<float>();
-    float* pSeq = seqT.data_ptr<float>();
-    float* pExtra = extraT.data_ptr<float>();
+    float* pCard = cardT.data_ptr<float>();
+    float* pAct = actT.data_ptr<float>();
     float* pRet = retT.data_ptr<float>();
     int64_t i = 0;
     for (const CriticSample& s : samples) {
-        std::copy(s.node.begin(), s.node.end(), pNode + i * kNodeInput);
-        std::copy(s.seq.begin(), s.seq.end(), pSeq + i * kSeqInput);
-        std::copy(s.extra.begin(), s.extra.end(), pExtra + i * kExtraInput);
+        std::copy(s.cardT.begin(), s.cardT.end(), pCard + i * kCardTensor);
+        std::copy(s.actT.begin(), s.actT.end(), pAct + i * kActTensor);
         pRet[i] = s.ret;
         ++i;
     }
@@ -1100,13 +908,10 @@ double Learner::updateCriticReplay(const std::deque<CriticSample>& samples, int 
         for (int64_t b = 0; b < nBatches; ++b) {
             const int64_t start = b * mbSize;
             const int64_t end = std::min(start + mbSize, B);
-            // 回放池张量在 CPU：索引也在 CPU 上算，结果再上设备（混合 dispatch
-            // 在 MPS 上会直接抛异常）。
             torch::Tensor mbIdx = perm.slice(0, start, end);
-            torch::Tensor nodeMb = nodeT.index_select(0, mbIdx).to(device);
-            torch::Tensor seqMb = seqT.index_select(0, mbIdx).to(device);
-            torch::Tensor extraMb = extraT.index_select(0, mbIdx).to(device);
-            torch::Tensor values = critic->forward(nodeMb, seqMb, extraMb).squeeze(-1);
+            torch::Tensor cardMb = cardT.index_select(0, mbIdx).to(device);
+            torch::Tensor actTMb = actT.index_select(0, mbIdx).to(device);
+            torch::Tensor values = critic->forwardAh(cardMb, actTMb).squeeze(-1);
             torch::Tensor retMb = retT.index_select(0, mbIdx).to(device);
             torch::Tensor vLoss = config.vfCoef * 0.5f * (values - retMb).pow(2).mean();
             criticOpt->zero_grad();

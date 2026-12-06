@@ -174,8 +174,8 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--ah-net` | 关 | 启用 AlphaHoldem 论文严格模式（8.6M 伪孪生，零手工特征） |
-| `--shared-actor` | 关 | 两座位共享 Actor（`--ah-net` 下同时共享 Critic） |
+| `--ah-net` | 默认开启 | AlphaHoldem 论文严格模式（8.6M 伪孪生，零手工特征；现已默认唯一启用，保留为空操作兼容参数） |
+| `--shared-actor` | 关 | 两座位共享 Actor 与 Critic |
 | `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | 网络宽度（论文规模：`1019` 与 `96, 192, 384`） |
 | `--device auto\|cpu\|cuda\|mps` | auto | 训练计算设备 |
 | `--mps-rollout` / `--mps-rollout-fp16` | 关 | 在 GPU 上运行批量采样推理（FP32 / FP16） |

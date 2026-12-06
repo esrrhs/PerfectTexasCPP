@@ -202,12 +202,10 @@ struct RolloutConfig {
     // R70：论文 K-Best Self-Play（Algorithm 2）。>0 时对手从**ELO 前 K 名**里
     // 均匀抽样（PFSP 权重关闭）。0 = 关（沿用旧的 recent/archive 抽样）。
     int kBest = 0;
-    // R70 论文严格模式（由 train --ah-net 自动置位，代码级强制）：
+    // R70 论文严格模式（train 默认且代码级强制启用）：
     // 论文「trains only one agent」——每局只有主智能体座位（learnerSeat）
     // 的决策进入经验；对手座位（K-Best 历史快照 / 首轮自对局副本）的
-    // transition 一律丢弃。旧配方把两座位都收集，既让历史快照的 off-policy
-    // 决策污染 PPO，也让单 iter 样本量约为论文 131,072 的 1.8 倍。
-    // 评估 / 旧 LSTM 路径保持 false（两座位都收集，行为逐位不变）。
+    // transition 一律丢弃。
     bool paperStrict = false;
     // R70 性能优化：
     //   deferCritic=true 时 rollout 跳过逐步骤 critic 前向，改在采样后按大 batch 在设备上
@@ -218,7 +216,7 @@ struct RolloutConfig {
     bool deferCritic = false;
     int rolloutBatch = 0;
     int mpsMinBatch = 64;
-    bool oracleReward = true;      // 开天眼稠密奖励
+    bool oracleReward = false;     // 论文严格模式默认关闭开天眼稠密奖励
     float oracleCoef = 0.05f;
     // R12：对「明显坏弃」加软惩罚（只在训练期、双方底牌已知时算）。
     // 每个弃牌决策扣 coef * max(0, eq - 赔率 - 0.15) * 底池/起始筹码。
@@ -245,11 +243,8 @@ struct RolloutConfig {
     int rangeEqSamples = 0;
     // rangeEq 里摊牌胜率的蒙特卡洛次数（转牌/河牌精确枚举，用不到这个）。
     int rangeEqIters = 48;
-    // 价值网是否吃"开天眼"特征（对手底牌 + 完美胜率）。默认 true。
-    // 关掉之后 critic 只能看到 actor 也看得到的信息，它拟合的是信息集上的
-    // 条件期望 E[return | 自己的信息]，函数更平滑、样本效率更高，但方差更大。
-    // 两种 baseline 都是合法的（不依赖动作），这是方差 / 泛化的取舍。
-    bool criticOracleExtra = true;
+    // 价值网是否吃"开天眼"特征（对手底牌 + 完美胜率）。默认 false（纯不完全信息）。
+    bool criticOracleExtra = false;
     // 脚本教师：对每个决策点枚举合法动作，用同一副牌做分支续演，得到
     // 低方差的动作价值 Q。Q 只用于蒸馏 actor（不进 PPO 优势），见 README。
     bool teacher = false;

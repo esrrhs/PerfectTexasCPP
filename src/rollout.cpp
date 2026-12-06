@@ -478,6 +478,18 @@ void writeTensors(const std::vector<Transition>& tmp, torch::Tensor& nodeT, torc
     }
 }
 
+torch::Tensor maskFromTransitions(const std::vector<Transition>& tmp) {
+    const int64_t B = static_cast<int64_t>(tmp.size());
+    torch::Tensor mask = torch::zeros({B, kNumActions}, torch::kFloat32);
+    float* pm = mask.data_ptr<float>();
+    for (int64_t i = 0; i < B; ++i) {
+        for (const ActionOption& a : tmp[static_cast<size_t>(i)].actions) {
+            pm[i * kNumActions + a.slot] = 1.0f;
+        }
+    }
+    return mask;
+}
+
 }  // namespace
 
 const Snapshot* HistoricalPool::at(int tier, int index) const {
@@ -786,7 +798,7 @@ static bool rangeWeightsForImpl(const HUState& now, int heroSeat, const RangeObs
     torch::NoGradGuard ng;
     torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
     writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
-    torch::Tensor logits = (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT);
+    torch::Tensor logits = (*oppActor)->forwardAh(cardT, actT, maskFromTransitions(tmp));
     const float* lp = logits.data_ptr<float>();
     std::vector<double> w(static_cast<size_t>(M), 0.0);
     double wsum = 0.0;
@@ -897,8 +909,7 @@ float rangeEquityFor(const HUState& now, int heroSeat, const RangeObs& last,
             wsum += p;
         }
     } else {
-        torch::Tensor logits = (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                    rangeEqT, cardT, actT);
+        torch::Tensor logits = (*oppActor)->forwardAh(cardT, actT, maskFromTransitions(tmp));
         const float* lp = logits.data_ptr<float>();
         for (int m = 0; m < M; ++m) {
             float probs[kNumActions];
@@ -1015,8 +1026,7 @@ void policyProbs(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, flo
 
     torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
     writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
-    torch::Tensor logits = (*actors[seat])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                    rangeEqT, cardT, actT);
+    torch::Tensor logits = (*actors[seat])->forwardAh(cardT, actT, maskFromTransitions(tmp));
     float probs[kNumActions];
     maskedSoftmaxTemp(logits.data_ptr<float>(), kNumActions, temp, probs);
     for (int k = 0; k < n; ++k) {
@@ -1056,8 +1066,7 @@ Move policyMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s, Rng&
 
     torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
     writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
-    torch::Tensor logits = (*actors[seat])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                    rangeEqT, cardT, actT);
+    torch::Tensor logits = (*actors[seat])->forwardAh(cardT, actT, maskFromTransitions(tmp));
     float probs[kNumActions];
     maskedSoftmaxTemp(logits.data_ptr<float>(), kNumActions, temp, probs);
     auto [slot, logp] = sampleFromProbs(probs, t.actions, rng);
@@ -1137,8 +1146,7 @@ std::vector<float> riverRangeFor(const HUState& now, int targetSeat, const Range
     torch::NoGradGuard ng;
     torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
     writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
-    torch::Tensor logits = (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                             rangeEqT, cardT, actT);
+    torch::Tensor logits = (*actor)->forwardAh(cardT, actT, maskFromTransitions(tmp));
     const float* lp = logits.data_ptr<float>();
     for (int m = 0; m < M; ++m) {
         float probs[kNumActions];
@@ -1207,8 +1215,7 @@ std::vector<float> turnRangeFor(const HUState& now, int targetSeat, const RangeO
     torch::NoGradGuard ng;
     torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
     writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
-    torch::Tensor logits = (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                             rangeEqT, cardT, actT);
+    torch::Tensor logits = (*actor)->forwardAh(cardT, actT, maskFromTransitions(tmp));
     const float* lp = logits.data_ptr<float>();
     for (int m = 0; m < M; ++m) {
         float probs[kNumActions];
@@ -1402,8 +1409,7 @@ void advanceLeaves(std::vector<Leaf>& live, const nn::Actor* const* actors, int 
 
         torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
         writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
-        torch::Tensor logits = (*actors[act])->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                       rangeEqT, cardT, actT);
+        torch::Tensor logits = (*actors[act])->forwardAh(cardT, actT, maskFromTransitions(tmp));
         const float* pLogits = logits.data_ptr<float>();
 
         for (size_t j = 0; j < idx.size(); ++j) {
@@ -1518,7 +1524,7 @@ Move policySearchMove(const nn::Actor* sb, const nn::Actor* bb, const HUState& s
             torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
             writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, false, cardT, actT);
             torch::Tensor logits =
-                (*oppActor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT);
+                (*oppActor)->forwardAh(cardT, actT, maskFromTransitions(tmp));
             const float* lp = logits.data_ptr<float>();
             double wsum = 0.0;
             for (int k = 0; k < M; ++k) {
@@ -2829,7 +2835,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
     }
 
     const bool useStreamingAh =
-        cfg.paperStrict && cfg.rolloutBatch > 0 && latest.actor[0]->config.ahNet &&
+        cfg.paperStrict && cfg.rolloutBatch > 0 &&
         cfg.fixedDeals == nullptr && cfg.initialDeals == nullptr && !cfg.duplicateDeals &&
         forcedSeat < 0 && cfg.fixedOpponent[0] == nullptr && cfg.fixedOpponent[1] == nullptr &&
         !cfg.mixedFrozen && cfg.policyTemp == 1.0f && !cfg.policyGreedy;
@@ -3439,18 +3445,16 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         writeTensors(tmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT,
                      critic != nullptr, cardT, actT);
 
+        torch::Tensor maskT = maskFromTransitions(tmp);
         torch::Tensor logits;
         const bool isLatestActor = (actor.get() == latest.actor[seat].get());
         if (rollDevReady(seat) && isLatestActor) {
             std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
             logits = gRolloutDevInfer.actor[seat]
-                         ->forward(rollToDev(nodeT), rollToDev(seqT), rollToDev(actFeatT),
-                                   rollToDev(actSampleT), rollToDev(actIdT), rollToDev(rangeEqT),
-                                   rollToDev(cardT), rollToDev(actT))
+                         ->forwardAh(rollToDev(cardT), rollToDev(actT), rollToDev(maskT))
                          .cpu();
         } else {
-            logits = actor->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT,
-                                    cardT, actT);
+            logits = actor->forwardAh(cardT, actT, maskT);
         }
         const float* pLogits = logits.data_ptr<float>();
         // 动作级集成：额外成员各跑一遍前向。它们看到的是同一个节点、同一批
@@ -3461,8 +3465,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             for (int e = 0; e < m; ++e) {
                 const nn::Actor* extra = cfg.ensembleExtra[seat][e];
                 if (extra == nullptr) continue;
-                ensLogits.push_back(
-                    (*extra)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT));
+                ensLogits.push_back((*extra)->forwardAh(cardT, actT, maskT));
             }
         }
         torch::Tensor values;
@@ -3471,12 +3474,11 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             if (rollDevReady(seat) && isLatestActor && gRolloutDevInfer.critic[seat] != nullptr) {
                 std::lock_guard<std::mutex> lk(gRolloutDevInfer.mtx);
                 values = gRolloutDevInfer.critic[seat]
-                             ->forward(rollToDev(nodeT), rollToDev(seqT), rollToDev(extraT),
-                                       rollToDev(cardT), rollToDev(actT))
+                             ->forwardAh(rollToDev(cardT), rollToDev(actT))
                              .squeeze(-1)
                              .cpu();
             } else {
-                values = (*critic)->forward(nodeT, seqT, extraT, cardT, actT).squeeze(-1);
+                values = (*critic)->forwardAh(cardT, actT).squeeze(-1);
             }
             pValues = values.data_ptr<float>();
         }
@@ -3987,8 +3989,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             torch::Tensor nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT, cardT, actT;
             writeTensors(gtmp, nodeT, seqT, extraT, actFeatT, actSampleT, actIdT, rangeEqT,
                          false, cardT, actT);
-            torch::Tensor logits = (*actor)->forward(nodeT, seqT, actFeatT, actSampleT, actIdT,
-                                                     rangeEqT, cardT, actT);
+            torch::Tensor logits = (*actor)->forwardAh(cardT, actT, maskFromTransitions(gtmp));
             const float* lp = logits.data_ptr<float>();
             for (size_t k = 0; k < group.size(); ++k) {
                 const int m = group[k];

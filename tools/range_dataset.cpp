@@ -114,45 +114,30 @@ std::vector<float> slotLikelihood(const HUState& pre, int seat, int slot,
     like.assign(avail.size(), 0.0f);
     if (avail.empty()) return like;
 
-    std::vector<float> node(avail.size() * kNodeInput);
-    std::vector<float> seq(avail.size() * kSeqInput);
+    std::vector<float> card(avail.size() * kCardTensor);
+    std::vector<float> act(avail.size() * kActTensor);
+    std::vector<float> mask(avail.size() * kNumActions);
     for (size_t m = 0; m < avail.size(); ++m) {
         HUState st = pre;
         st.hole[seat][0] = static_cast<uint8_t>(avail[m].a);
         st.hole[seat][1] = static_cast<uint8_t>(avail[m].b);
-        Obs obs;
-        encodeObservation(st, obs, 0.5f);
-        std::copy(obs.node.begin(), obs.node.end(), node.begin() + m * kNodeInput);
-        std::copy(obs.seq.begin(), obs.seq.end(), seq.begin() + m * kSeqInput);
+        encodeAhTensors(st, card.data() + m * kCardTensor, act.data() + m * kActTensor,
+                        mask.data() + m * kNumActions);
     }
 
     torch::NoGradGuard ng;
     for (size_t base = 0; base < avail.size(); base += kBatch) {
         const size_t B = std::min<size_t>(kBatch, avail.size() - base);
-        const int64_t L = int64_t(B) * n;
-        auto nodeT = torch::from_blob(node.data() + base * kNodeInput,
-                                      {int64_t(B), kNodeInput},
+        auto cardT = torch::from_blob(card.data() + base * kCardTensor,
+                                      {int64_t(B), kCardTensor},
                                       torch::TensorOptions().dtype(torch::kFloat32)).clone();
-        auto seqT = torch::from_blob(seq.data() + base * kSeqInput,
-                                     {int64_t(B), kHistSteps, kHistDim},
+        auto actT = torch::from_blob(act.data() + base * kActTensor,
+                                     {int64_t(B), kActTensor},
                                      torch::TensorOptions().dtype(torch::kFloat32)).clone();
-        auto featT = torch::empty({L, kActionInput}, torch::TensorOptions().dtype(torch::kFloat32));
-        auto sampleT = torch::empty({L}, torch::TensorOptions().dtype(torch::kLong));
-        auto idT = torch::empty({L}, torch::TensorOptions().dtype(torch::kLong));
-        auto rqT = torch::full({int64_t(B)}, 0.5f, torch::TensorOptions().dtype(torch::kFloat32));
-        float* pf = featT.data_ptr<float>();
-        int64_t* ps = sampleT.data_ptr<int64_t>();
-        int64_t* pi = idT.data_ptr<int64_t>();
-        for (size_t m = 0; m < B; ++m) {
-            for (int k = 0; k < n; ++k) {
-                const int64_t row = int64_t(m) * n + k;
-                std::copy(opts[static_cast<size_t>(k)].feat.begin(),
-                          opts[static_cast<size_t>(k)].feat.end(), pf + row * kActionInput);
-                ps[row] = int64_t(m);
-                pi[row] = int64_t(lm[k].slot);
-            }
-        }
-        torch::Tensor logits = actor->forward(nodeT, seqT, featT, sampleT, idT, rqT);
+        auto maskT = torch::from_blob(mask.data() + base * kNumActions,
+                                      {int64_t(B), kNumActions},
+                                      torch::TensorOptions().dtype(torch::kFloat32)).clone();
+        torch::Tensor logits = actor->forwardAh(cardT, actT, maskT);
         const float* lp = logits.data_ptr<float>();
         for (size_t m = 0; m < B; ++m) {
             float probs[kNumActions];

@@ -430,26 +430,28 @@ void testNetwork() {
 
     texas::nn::ModelConfig mc;
     mc.hidden = 64;
-    mc.lstmHidden = 32;
     texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
     texas::nn::Critic critic(std::make_shared<texas::nn::CriticImpl>(mc));
     actor->eval();
     critic->eval();
 
     const int64_t B = 3;
-    const int64_t L = 7;
-    torch::Tensor node = torch::rand({B, texas::kNodeInput});
-    torch::Tensor seq = torch::rand({B, texas::kHistSteps, texas::kHistDim});
-    torch::Tensor extra = torch::rand({B, texas::kExtraInput});
-    torch::Tensor actFeat = torch::rand({L, texas::kActionInput});
-    torch::Tensor actSample = torch::tensor({0, 0, 0, 1, 1, 2, 2});
-    torch::Tensor actId = torch::tensor({0, 1, 3, 1, 5, 2, 7});
+    torch::Tensor cardT = torch::rand({B, texas::kCardTensor});
+    torch::Tensor actT = torch::rand({B, texas::kActTensor});
+    torch::Tensor legalMask = torch::zeros({B, texas::kNumActions});
+    legalMask[0][0] = 1.0f;
+    legalMask[0][1] = 1.0f;
+    legalMask[0][3] = 1.0f;
+    legalMask[1][1] = 1.0f;
+    legalMask[1][5] = 1.0f;
+    legalMask[2][2] = 1.0f;
+    legalMask[2][7] = 1.0f;
 
     torch::NoGradGuard ng;
-    torch::Tensor logits = actor->forward(node, seq, actFeat, actSample, actId);
+    torch::Tensor logits = actor->forwardAh(cardT, actT, legalMask);
     CHECK(logits.size(0) == B);
     CHECK(logits.size(1) == texas::kNumActions);
-    torch::Tensor values = critic->forward(node, seq, extra);
+    torch::Tensor values = critic->forwardAh(cardT, actT);
     CHECK(values.size(0) == B);
 
     const float* lp = logits.data_ptr<float>();
@@ -460,7 +462,7 @@ void testNetwork() {
     actor->saveTo(path);
     texas::nn::Actor actor2(std::make_shared<texas::nn::ActorImpl>(mc));
     CHECK(actor2->loadFrom(path));
-    torch::Tensor logits2 = actor2->forward(node, seq, actFeat, actSample, actId);
+    torch::Tensor logits2 = actor2->forwardAh(cardT, actT, legalMask);
     const float* lp2 = logits2.data_ptr<float>();
     double maxDiff = 0;
     for (int64_t i = 0; i < B * texas::kNumActions; ++i) {
@@ -520,9 +522,8 @@ void testAhNet() {
     // R70：5 档全部合法（列 3..7），槽位号直接就是张量列号。
     for (int c = 3; c <= 7; ++c) CHECK(obs.actT[legalRowBase + c] == 1.0f);
 
-    // ---- 3) 双 ConvNet 前向/反向 + 存取 + 旧检查点拒绝 ----
+    // ---- 3) 双 ConvNet 前向/反向 + 存取 ----
     texas::nn::ModelConfig amc;
-    amc.ahNet = true;
     amc.hidden = 64;
     texas::nn::Actor ahActor(std::make_shared<texas::nn::ActorImpl>(amc));
     texas::nn::Critic ahCritic(std::make_shared<texas::nn::CriticImpl>(amc));
@@ -537,12 +538,7 @@ void testAhNet() {
     // ahNet 前向缺张量必须抛错（防静默垃圾）
     bool threw = false;
     try {
-        torch::Tensor node0 = torch::rand({1, texas::kNodeInput});
-        torch::Tensor seq0 = torch::zeros({1, texas::kHistSteps, texas::kHistDim});
-        torch::Tensor feat0 = torch::rand({1, texas::kActionInput});
-        torch::Tensor samp0 = torch::tensor({0});
-        torch::Tensor id0 = torch::tensor({1});
-        ahActor->forward(node0, seq0, feat0, samp0, id0);
+        ahActor->forwardAh(torch::Tensor(), torch::Tensor());
     } catch (const std::exception&) {
         threw = true;
     }
@@ -586,15 +582,6 @@ void testAhNet() {
     texas::nn::Actor ahActor2(std::make_shared<texas::nn::ActorImpl>(amc));
     CHECK(ahActor2->loadFrom(ahPath));
 
-    // LSTM 检查点 ↔ ahNet 实例互相拒绝
-    const std::string lstmPath = "/tmp/perfecttexas_test_lstm.pt";
-    texas::nn::Actor lstmActor(std::make_shared<texas::nn::ActorImpl>(texas::nn::ModelConfig{}));
-    lstmActor->saveTo(lstmPath);
-    texas::nn::Actor ahRefuser(std::make_shared<texas::nn::ActorImpl>(amc));
-    CHECK(!ahRefuser->loadFrom(lstmPath));
-    texas::nn::Actor lstmRefuser(std::make_shared<texas::nn::ActorImpl>(texas::nn::ModelConfig{}));
-    CHECK(!lstmRefuser->loadFrom(ahPath));
-
     // policyMove 部署路径：ahNet 网络给出合法动作（新网 head 零初始化 → 分布均匀）
     texas::HUState sm = rigged("Ah", "Ks", "Qd", "Jc");
     texas::Rng mrng(777);
@@ -613,7 +600,6 @@ void testPaperStrict() {
 
     // ---- 1) 8.6M 精确校准，且严格模式下没有任何辅助头参数 ----
     texas::nn::ModelConfig pmc;
-    pmc.ahNet = true;
     pmc.hidden = 1019;
     pmc.convWidth1 = 96;
     pmc.convWidth2 = 192;
@@ -633,48 +619,28 @@ void testPaperStrict() {
     CHECK(params == 8602106);
     CHECK(auxParams == 0);
 
-    // 旧 LSTM 路径必须仍注册辅助头（严格模式不得改动旧配方）
-    texas::nn::Actor la(std::make_shared<texas::nn::ActorImpl>(texas::nn::ModelConfig{}));
-    int lstmAux = 0;
-    for (const auto& kv : la->named_parameters()) {
-        if (isAuxKey(kv.key())) ++lstmAux;
-    }
-    CHECK(lstmAux > 0);
-
-    // ---- 2) 前向不读 388 维手工 node、16 维手工 actFeat，也不读 rangeEq ----
+    // ---- 2) 前向仅依赖两条 ConvNet 的输入，且严格按 legalMask 屏蔽非法动作 ----
     // 扰动 head 让分数非零，否则「全零 logits」会让这个断言形同虚设。
     {
         torch::NoGradGuard ng;
         pa->head->weight.normal_(0.0, 0.1);
         pa->head->bias.normal_(0.0, 0.01);
     }
-    const int64_t B = 2, L = 3;
-    torch::Tensor node = torch::rand({B, texas::kNodeInput});
-    torch::Tensor node2 = torch::rand({B, texas::kNodeInput}) * 7.0f;
-    torch::Tensor seq = torch::zeros({B, texas::kHistSteps, texas::kHistDim});
+    const int64_t B = 2;
     torch::Tensor cardT = torch::rand({B, texas::kCardTensor});
     torch::Tensor actT = torch::rand({B, texas::kActTensor});
-    torch::Tensor feat = torch::rand({L, texas::kActionInput});
-    torch::Tensor feat2 = torch::rand({L, texas::kActionInput}) * 13.0f - 5.0f;
-    torch::Tensor samp = torch::tensor({0, 0, 1});
-    torch::Tensor id = torch::tensor({1, 2, 3});
-    torch::Tensor rq0 = torch::zeros({B});
-    torch::Tensor rq1 = torch::ones({B});
-    pa->eval();
-    torch::Tensor l0 = pa->forward(node, seq, feat, samp, id, rq0, cardT, actT);
-    torch::Tensor l1 = pa->forward(node2, seq, feat2, samp, id, rq1, cardT, actT);
-    CHECK(torch::allclose(l0, l1, 1e-6, 1e-6));
-    // forwardAh 与 legacy forward 逐位一致
     torch::Tensor lmask = torch::zeros({B, texas::kNumActions});
     lmask[0][1] = 1.0f;
     lmask[0][2] = 1.0f;
     lmask[1][3] = 1.0f;
+    pa->eval();
     torch::Tensor lAh = pa->forwardAh(cardT, actT, lmask);
-    CHECK(torch::allclose(l0, lAh, 1e-6, 1e-6));
+    CHECK(lAh[0][0].item<float>() < -1e8f);
+    CHECK(lAh[0][1].item<float>() > -1e8f);
     // 前向必须真的依赖两条 ConvNet 的输入
     torch::Tensor cardT2 = torch::rand({B, texas::kCardTensor});
-    torch::Tensor l2 = pa->forward(node, seq, feat, samp, id, rq0, cardT2, actT);
-    CHECK(!torch::allclose(l0, l2, 1e-6, 1e-6));
+    torch::Tensor l2 = pa->forwardAh(cardT2, actT, lmask);
+    CHECK(!torch::allclose(lAh, l2, 1e-6, 1e-6));
 
     // ---- 2b) 历史动作张量第 4 行记录完整合法掩码 + 固定槽位不左移 ----
     {
@@ -738,7 +704,6 @@ void testPaperStrict() {
 
     // ---- 3) 每局只有一个主智能体座位进经验；critic 不吃开天眼 extra ----
     texas::nn::ModelConfig rmc;
-    rmc.ahNet = true;
     rmc.hidden = 32;
     rmc.convWidth1 = 8;
     rmc.convWidth2 = 8;
@@ -2379,189 +2344,6 @@ void testAnyAmount() {
     }
 }
 
-// 对手建模头：三个输出形状正确、概率有界；残差支路确实接进了动作分数。
-void testOppModel() {
-    section("对手牌力建模头");
-
-    texas::nn::ModelConfig mc;
-    mc.hidden = 32;
-    mc.lstmHidden = 16;
-    texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
-    actor->eval();
-
-    const int64_t B = 4;
-    const int64_t L = 8;
-    torch::Tensor node = torch::rand({B, texas::kNodeInput});
-    torch::Tensor seq = torch::rand({B, texas::kHistSteps, texas::kHistDim});
-    torch::Tensor actFeat = torch::rand({L, texas::kActionInput});
-    torch::Tensor actSample = torch::tensor({0, 0, 1, 1, 2, 2, 3, 3});
-    torch::Tensor actId = torch::tensor({0, 1, 2, 3, 4, 5, 6, 7});
-
-    torch::NoGradGuard ng;
-    auto out = actor->forwardAll(node, seq, actFeat, actSample, actId);
-    CHECK(out.logits.size(0) == B && out.logits.size(1) == texas::kNumActions);
-    CHECK(out.eqHat.size(0) == B);
-    CHECK(out.oppHat.size(0) == B);
-
-    torch::Tensor eqMin = out.eqHat.min(), eqMax = out.eqHat.max();
-    torch::Tensor opMin = out.oppHat.min(), opMax = out.oppHat.max();
-    CHECK(eqMin.item<double>() >= 0.0 && eqMax.item<double>() <= 1.0);
-    CHECK(opMin.item<double>() >= 0.0 && opMax.item<double>() <= 1.0);
-
-    // 末层零初始化：两支残差都不改变策略（与"只走主干"的旧模型等价）。
-    torch::Tensor logits0 = out.logits.clone();
-    const float* l0 = logits0.data_ptr<float>();
-    for (int64_t i = 0; i < B; ++i) {
-        for (int a = 0; a < texas::kNumActions; ++a) {
-            const float v = l0[i * texas::kNumActions + a];
-            if (v > -1e8f) CHECK(std::isfinite(v));
-        }
-    }
-
-    // 把 opp 残差末层改成非零后，动作分数必须变化（证明支路接通了）。
-    {
-        torch::NoGradGuard ng2;
-        actor->oppAct2->weight.fill_(0.5);
-        actor->oppAct2->bias.fill_(0.25);
-    }
-    auto out2 = actor->forwardAll(node, seq, actFeat, actSample, actId);
-    const float* l1 = out2.logits.data_ptr<float>();
-    double diff = 0.0;
-    for (int64_t i = 0; i < B * texas::kNumActions; ++i) {
-        if (l0[i] < -1e8f) continue;
-        diff = std::max(diff, std::fabs(double(l0[i] - l1[i])));
-    }
-    CHECK(diff > 1e-4);
-}
-
-// ---------------------------------------------------------------- 范围胜率特征
-
-// rangeEq 是 rollout 里"组合级"算出来的输入特征：采样对手底牌、按对手最近
-// 动作的策略似然做贝叶斯重加权、再算我方摊牌胜率。测试钉住：
-//   1) 新支路末层零初始化 => 与旧检查点行为逐位相同；
-//   2) 接通后不同 rangeEq 会改变动作分数，且按行（样本）区分；
-//   3) rollout 填出的值在 [0,1]，且打开 rangeEq 不改变发牌/动作随机流；
-//   4) 同一 seed 的结果可复现。
-void testRangeEq() {
-    section("范围胜率特征");
-
-    texas::nn::ModelConfig mc;
-    mc.hidden = 32;
-    mc.lstmHidden = 16;
-    texas::nn::Actor actor(std::make_shared<texas::nn::ActorImpl>(mc));
-    actor->eval();
-
-    const int64_t B = 4;
-    const int64_t L = 8;
-    torch::Tensor node = torch::rand({B, texas::kNodeInput});
-    torch::Tensor seq = torch::rand({B, texas::kHistSteps, texas::kHistDim});
-    torch::Tensor actFeat = torch::rand({L, texas::kActionInput});
-    torch::Tensor actSample = torch::tensor({0, 0, 1, 1, 2, 2, 3, 3});
-    torch::Tensor actId = torch::tensor({0, 1, 2, 3, 4, 5, 6, 7});
-    torch::Tensor rqLo = torch::zeros({B});
-    torch::Tensor rqHi = torch::ones({B});
-
-    torch::NoGradGuard ng;
-    auto zero = actor->forwardAll(node, seq, actFeat, actSample, actId);
-    auto zero2 = actor->forwardAll(node, seq, actFeat, actSample, actId);
-    CHECK(torch::equal(zero.logits, zero2.logits));
-    auto lo = actor->forwardAll(node, seq, actFeat, actSample, actId, rqLo);
-    auto hi = actor->forwardAll(node, seq, actFeat, actSample, actId, rqHi);
-    // 零初始化：显式喂 0/1 与不喂（中性 0.5）结果必须逐位相同。
-    CHECK(torch::allclose(zero.logits, lo.logits));
-    CHECK(torch::allclose(zero.logits, hi.logits));
-
-    {
-        torch::NoGradGuard ng2;
-        actor->rngAct2->weight.fill_(0.7);
-        actor->rngAct2->bias.fill_(0.1);
-    }
-    auto lo2 = actor->forwardAll(node, seq, actFeat, actSample, actId, rqLo);
-    auto hi2 = actor->forwardAll(node, seq, actFeat, actSample, actId, rqHi);
-    const float* a = lo2.logits.data_ptr<float>();
-    const float* b = hi2.logits.data_ptr<float>();
-    double diff = 0.0;
-    for (int64_t i = 0; i < B * texas::kNumActions; ++i) {
-        if (a[i] < -1e8f) continue;
-        diff = std::max(diff, std::fabs(double(a[i] - b[i])));
-    }
-    CHECK(diff > 1e-4);
-
-    // 同一 seed 的两次 rollout：rangeEq 可复现，且全部落在 [0,1]。
-    texas::nn::ModelConfig mc2;
-    mc2.hidden = 32;
-    mc2.lstmHidden = 16;
-    texas::ModelSet models;
-    for (int s = 0; s < 2; ++s) {
-        models.actor[s] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc2));
-        models.critic[s] = texas::nn::Critic(std::make_shared<texas::nn::CriticImpl>(mc2));
-    }
-    auto run = [&](int samples) {
-        texas::RolloutConfig cfg;
-        cfg.games = 12;
-        cfg.seed = 777;
-        cfg.historicalProb = 0.0f;
-        cfg.ruleProb = 1.0f;  // 规则机器人不用全局随机流，牌局可复现
-        cfg.randomProb = 0.0f;
-        cfg.solidProb = 0.0f;
-        cfg.oracleReward = false;
-        cfg.teacher = false;
-        cfg.rangeEqSamples = samples;
-        cfg.rangeEqIters = 8;
-        std::array<std::vector<texas::Transition>, 2> tr;
-        texas::RolloutStats stats;
-        texas::collectRollout(models, nullptr, cfg, tr, stats);
-        return tr;
-    };
-
-    const auto off = run(0);
-    const auto off2 = run(0);
-    const auto on1 = run(8);
-    const auto on2 = run(8);
-
-    auto sameTrajectory = [](const std::array<std::vector<texas::Transition>, 2>& a,
-                             const std::array<std::vector<texas::Transition>, 2>& b) {
-        if (a[0].size() != b[0].size() || a[1].size() != b[1].size()) return false;
-        for (int s = 0; s < 2; ++s) {
-            for (size_t i = 0; i < a[s].size(); ++i) {
-                if (a[s][i].action != b[s][i].action) return false;
-                if (a[s][i].node != b[s][i].node) return false;
-                if (a[s][i].actions.size() != b[s][i].actions.size()) return false;
-            }
-        }
-        return true;
-    };
-
-    // 关闭时两次运行逐位一致（规则机器人 + 固定 seed）；打开 rangeEq 后，
-    // 零初始化支路不改变 logits，牌局本身也必须逐位相同。
-    CHECK(sameTrajectory(off, off2));
-    CHECK(sameTrajectory(off, on1));
-
-    bool allInRange = true;
-    bool allNeutralOff = true;
-    double minV = 1.0, maxV = 0.0;
-    size_t n = 0;
-    for (int s = 0; s < 2; ++s) {
-        for (const auto& t : off[s]) {
-            if (t.rangeEq != 0.5f) allNeutralOff = false;
-        }
-        CHECK(on1[s].size() == on2[s].size());
-        for (size_t i = 0; i < on1[s].size(); ++i) {
-            const float v = on1[s][i].rangeEq;
-            CHECK(v == on2[s][i].rangeEq);  // 同一 seed 可复现
-            if (!(v >= 0.0f && v <= 1.0f)) allInRange = false;
-            minV = std::min(minV, double(v));
-            maxV = std::max(maxV, double(v));
-            ++n;
-        }
-    }
-    CHECK(allInRange);
-    CHECK(allNeutralOff);
-    CHECK(n > 0);
-    // 真的是按牌面算出来的，而不是常数：至少要有明显的变化范围。
-    CHECK(maxV - minV > 0.05);
-}
-
 // 河牌 CFR+ 求解器：组合空间、根策略合法性、EV 界、收敛（BR 差随迭代下降）。
 void testRiverCfr() {
     section("河牌 CFR+ 求解");
@@ -3417,8 +3199,6 @@ int main() {
     testAnyAmount();
     testPpo();
     testNetwork();
-    testOppModel();
-    testRangeEq();
     testTeacher();
     testLeague();
     testEnsemble();

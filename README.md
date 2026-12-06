@@ -174,8 +174,8 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 
 | Argument | Default | Description |
 |---|---|---|
-| `--ah-net` | off | Enable AlphaHoldem paper-strict mode (8.6M pseudo-siamese, zero handcrafted features) |
-| `--shared-actor` | off | Share Actor (and Critic in `--ah-net` mode) across both seats |
+| `--ah-net` | on (default) | AlphaHoldem paper-strict mode (8.6M pseudo-siamese, zero handcrafted features; always enabled, kept as no-op flag) |
+| `--shared-actor` | off | Share Actor and Critic across both seats |
 | `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | Network widths (paper scale: `1019` and `96, 192, 384`) |
 | `--device auto\|cpu\|cuda\|mps` | auto | Training device |
 | `--mps-rollout` / `--mps-rollout-fp16` | off | Run batched rollout inference on GPU (FP32 / FP16) |
