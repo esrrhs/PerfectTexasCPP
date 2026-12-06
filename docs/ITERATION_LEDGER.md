@@ -5465,3 +5465,66 @@ batch≥256 才进入高吞吐区，**2048 最大**。⇒ 更新段应走 MPS + 
   work stealing 保留。从零重启（丢 3 个 update）。
 - **教训**：**bench 的「最优 batch」不能直接用于训练**，必须给 critic/optimizer 留余量；
   MPS 内存上限 42.43 GB 是硬墙，超了就 terminate，不会优雅降级。
+
+### 10. 12-06 10:40 交接状态（用户暂停，移交后续执行）
+
+**当前状态**：训练**已停在 u12**（不是 u100）。检查点 `~/models/r70_align/`，
+`meta.txt` 内容 `action_space=9 / update=12 / elo=1500.0000`。u13..u100 未跑。
+
+**配置**（脚本 `~/models/r70_align_chain.sh`，launchd 标签 `com.perfecttexas.r70align`）：
+
+```
+--ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384
+--games 27000 --updates 100 --workers 4 --minibatch 2048 --device mps
+--lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0
+--k-best 8 --historical-prob 1.0 --league-auto --eval-every 25 --league-rr-hands 50
+OMP_NUM_THREADS=1 / MKL_NUM_THREADS=1
+work stealing：64 块（main.cpp: chunksPerWorker=8）
+每 update 保存检查点 + 每轮 emptyCache() 释放 MPS 缓存池
+```
+
+- `--games` 从 54,000 降到 27,000、`--updates` 从 50 提到 100：**内存减半，总手数 2.81M 不变**
+  （4 轮 × 54k + 96 轮 × 27k）。模型结构与参数量未动（8,602,098）。
+
+**续跑（脚本自动接上）**：
+
+```bash
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.perfecttexas.r70align.plist
+```
+脚本会读 `meta.txt` 的 `update=12`，自动 `--updates 88` + `--resume`，从 u13 跑到 u100。
+
+**停止**：
+
+```bash
+touch ~/models/.r70_align.STOP && launchctl bootout gui/$UID/com.perfecttexas.r70align
+```
+
+**今天踩过并已修的坑（勿回退）**：
+
+| # | 坑 | 症状 | 修复 | 提交 |
+|---|---|---|---|---|
+| 1 | Trinal-Clip 式 (3) 字面对**全部样本**放宽到 δ1 | 首个 update `kl=1.6e+01`，u2 起坍缩成「永远全下」（sd%→100%、jam%→50%、entropy→0） | 回滚到「仅负优势放宽」，`testTrinalClipFormula` 锁定 | `756a8c4` |
+| 2 | 检查点保存嵌在 `evalEvery` 块内 | 把 `--eval-every` 调到 25 后，崩溃丢 25 轮 | 保存与评测解耦，每 update 落盘 | `0d3d2fe` |
+| 3 | `meta.txt` 只记 action_space | 续跑必须手算 `--update-offset`，错一次白跑 | meta 记 `update/elo`，`--resume` 自动接 | `e0a57d5` |
+| 4 | 历史对手池只在内存 | 续跑后池空 ⇒ `--historical-prob 1.0` 退化成纯自对局 | 池持久化到 `<out>/pool/`，按 update 重放 | `e0a57d5` |
+| 5 | `--minibatch 4096`（bench 最优） | 训练时 actor+critic+optimizer+rollout 共存，MPS 顶到 42.43 GB OOM | 回退 2048 | `457aa62` |
+| 6 | **MPS allocator 缓存池只增不减** | u12 撞 42.43 GB OOM（games 减半也照样崩，说明与样本量无关） | 每轮 `at::mps::getIMPSAllocator()->emptyCache()` | `e1b0464` |
+
+**性能现状**（work stealing + OMP=1 之后）：采样约 5.5 ms/手（10k 手实测 54.55 s），
+单 update ≈6 分钟（27k 手 / 4 workers），88 轮 ≈9 小时。CPU profile 仍显示
+卷积相关 ~55%（其中 `compute_kernel_packing` ~32%，LibTorch 内部固定开销）、
+线程等待 ~42%；**逻辑（applyMove）只占 0.05%**。`--mps-rollout` 实测慢 29%，已否决（默认关闭）。
+
+**下一步（接管者请按此顺序）**：
+
+1. 续训到 u100（约 9 小时）；
+2. u25 / u50 / u75 / u100 会自动跑内部评测，看 `~/models/r70_align/metric_log.csv`
+   （列：`update,h2h,rule,random,solid,best_h2h,is_best`）趋势是否向上；
+3. 跑满后做**对外报数**：1,500 手 Slumbot（新 seed 97xxx、`--delay-ms 150`、R43 三个部署开关）
+   → `python3 tools/ext_report.py <csv>`（全下 EV 调整、逐手重算）；
+4. 与历史基准 **−0.3983 ± 0.0862 BB/手**（`stn2` + R43 两件套、28,993 手）对比：
+   点估计 ≤ −0.40 且 SE 可比 ⇒ 已追上旧线；明显更好 ⇒ 扩样 12k；更差 ⇒ 记录后继续加跑。
+
+**红线（不要破）**：模型结构/参数量（8,602,098）、9 槽、hidden 1019、conv 96/192/384、
+Trinal-Clip δ1=3、γ=0.999、lr 3e-4、clip 0.2、熵 0 一律不动；训练细节
+（minibatch/epochs/device/workers/games/updates）可调。
