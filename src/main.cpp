@@ -27,6 +27,13 @@
 
 #include <torch/torch.h>
 
+#ifdef __APPLE__
+// 12-06：MPS 的 allocator 会把已分配的 buffer 缓存在池里不归还系统。
+// 连续多轮 PPO 更新后累积到 42.43 GB 上限就抛 OOM（u12 崩过一次）。
+// 每轮结束调用 emptyCache() 释放缓存池。
+#include <ATen/mps/MPSAllocatorInterface.h>
+#endif
+
 #include "texas/eval.hpp"
 #include "texas/features.hpp"
 #include "texas/hu.hpp"
@@ -1847,6 +1854,13 @@ int cmdTrain(int argc, char** argv) {
         }
         saveModels(models.actor, models.critic, outDir, u, mainElo);
         for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
+#ifdef __APPLE__
+        // 12-06：每轮清一次 MPS 缓存池。不清的话 allocator 只增不减，
+        // u12 就撞 42.43 GB 上限抛 OOM（实测）。
+        if (device.type() == torch::kMPS) {
+            at::mps::getIMPSAllocator()->emptyCache();
+        }
+#endif
     }
 
     saveModels(models.actor, models.critic, outDir, updateOffset + updates, mainElo);
