@@ -1333,7 +1333,7 @@ int cmdTrain(int argc, char** argv) {
             // 12-06 动态领取（work stealing）：原先按 workers 静态均分，牌局长度差异
             // 很大，收尾阶段只剩 1–2 个线程还在跑（4,000 手 24 s、54,000 手 16 min，
             // 规模 ×13.5 但耗时 ×40 的主因）。改成切成小块、谁跑完谁领下一块。
-            const int chunksPerWorker = 4;
+            const int chunksPerWorker = 8;
             const int chunkSize = std::max(1, rcfg.games / (workers * chunksPerWorker));
             const int nChunks = (rcfg.games + chunkSize - 1) / chunkSize;
             std::atomic<int> nextChunk{0};
