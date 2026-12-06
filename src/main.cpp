@@ -336,13 +336,34 @@ void usage() {
 // 不允许"加载成功但策略是垃圾"。
 constexpr const char* kActionSpaceMetaFile = "meta.txt";
 
-void writeActionSpaceMeta(const std::string& dir) {
+// 12-06：meta 同时记录 update 轮次与主策略 ELO，让 --resume 能自动接上计数。
+// 之前只写 action_space，续跑必须手动 --update-offset，算错一次就白跑。
+void writeActionSpaceMeta(const std::string& dir, int update = -1, double elo = -1.0) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     std::FILE* f = std::fopen((dir + "/" + kActionSpaceMetaFile).c_str(), "w");
     if (!f) return;
     std::fprintf(f, "action_space=%d\n", texas::kNumActions);
+    if (update >= 0) std::fprintf(f, "update=%d\n", update);
+    if (elo > 0.0) std::fprintf(f, "elo=%.4f\n", elo);
     std::fclose(f);
+}
+
+// 读 meta 里的 update 轮次（复用旧检查点没有该行时返回 0）。
+int readMetaUpdate(const std::string& dir) {
+    std::FILE* f = std::fopen((dir + "/" + kActionSpaceMetaFile).c_str(), "r");
+    if (!f) return 0;
+    char line[128];
+    int u = 0;
+    while (std::fgets(line, sizeof line, f)) {
+        const char* p = std::strstr(line, "update=");
+        if (p != nullptr) {
+            u = std::atoi(p + 7);
+            break;
+        }
+    }
+    std::fclose(f);
+    return u;
 }
 
 // false = 该目录的检查点不是当前动作空间的（旧 19 槽检查点已作废）。
@@ -369,14 +390,72 @@ bool checkActionSpaceMeta(const std::string& dir) {
 }
 
 void saveModels(const texas::nn::Actor* actors, const texas::nn::Critic* critics,
-                const std::string& dir) {
+                const std::string& dir, int update = -1, double elo = -1.0) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     for (int s = 0; s < 2; ++s) {
         actors[s]->saveTo(dir + "/actor" + std::to_string(s) + ".pt");
         critics[s]->saveTo(dir + "/critic" + std::to_string(s) + ".pt");
     }
-    writeActionSpaceMeta(dir);
+    writeActionSpaceMeta(dir, update, elo);
+}
+
+// 12-06：历史对手池持久化。池只在内存里的话，--resume 后池是空的，
+// 而 --historical-prob 1.0 要求「对手必须是历史快照」⇒ 会退化成纯自对局，
+// 训练分布和原进程不是一回事。这里把每个快照的 actor 存到 <dir>/pool/。
+// critic 不进池（rollout 只用 actor），24 个快照约 1.6 GB。
+void savePool(const texas::HistoricalPool& pool, const std::string& dir) {
+    const std::string pdir = dir + "/pool";
+    std::error_code ec;
+    std::filesystem::create_directories(pdir, ec);
+    std::FILE* csv = std::fopen((pdir + "/pool.csv").c_str(), "w");
+    if (csv == nullptr) return;
+    std::fprintf(csv, "update,elo\n");
+    for (const texas::Snapshot* s : pool.uniqueMembers()) {
+        for (int k = 0; k < 2; ++k) {
+            s->actor[k]->saveTo(pdir + "/snap_" + std::to_string(s->update) + "_" +
+                                std::to_string(k) + ".pt");
+        }
+        std::fprintf(csv, "%d,%.4f\n", s->update, s->elo);
+    }
+    std::fclose(csv);
+}
+
+// 按 update 升序逐个 push，push 会自动重建 recent/archive 的几何分层。
+void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap, int archiveCap,
+              const texas::nn::ModelConfig& mc) {
+    const std::string pdir = dir + "/pool";
+    std::FILE* csv = std::fopen((pdir + "/pool.csv").c_str(), "r");
+    if (csv == nullptr) return;
+    char line[128];
+    std::fgets(line, sizeof line, csv);  // header
+    std::vector<std::pair<int, double>> rows;
+    while (std::fgets(line, sizeof line, csv)) {
+        int u = 0;
+        double e = 0.0;
+        if (std::sscanf(line, "%d,%lf", &u, &e) == 2) rows.emplace_back(u, e);
+    }
+    std::fclose(csv);
+    std::sort(rows.begin(), rows.end());
+    int loaded = 0;
+    for (const auto& [u, e] : rows) {
+        auto snap = std::make_shared<texas::Snapshot>();
+        bool ok = true;
+        for (int k = 0; k < 2 && ok; ++k) {
+            snap->actor[k] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(mc));
+            ok = snap->actor[k]->loadFrom(pdir + "/snap_" + std::to_string(u) + "_" +
+                                          std::to_string(k) + ".pt");
+            snap->actor[k]->eval();
+        }
+        if (!ok) continue;
+        snap->update = u;
+        snap->elo = e;
+        pool.push(snap, recentCap, archiveCap);
+        ++loaded;
+    }
+    if (loaded > 0) {
+        std::printf("resumed pool: %d snapshots from %s\n", loaded, pdir.c_str());
+    }
 }
 
 bool loadModels(texas::nn::Actor* actors, texas::nn::Critic* critics, const std::string& dir) {
@@ -962,6 +1041,10 @@ int cmdTrain(int argc, char** argv) {
     };
 
     texas::HistoricalPool pool;
+    // 12-06：--resume 时恢复历史对手池（否则池空 ⇒ --historical-prob 1.0 退化）。
+    if (!resumeDir.empty()) {
+        loadPool(pool, resumeDir, recentCap, archiveCap, mc);
+    }
     // R70：当前策略自己的 ELO（联赛里它也是一名成员；新快照继承这个分）。
     double mainElo = 1500.0;
     texas::RolloutConfig rcfg;
@@ -1310,7 +1393,15 @@ int cmdTrain(int argc, char** argv) {
     // metric_log/best/Snapshot 用全局编号——否则每次重启计数器从 1 重数，
     // metric_log 里多段运行的行号互相冲突，进度解析和随跑闸门都会失真。
     // 退火类进度（教师/熵）仍用本地计数 lu。
-    const int updateOffset = argInt(argc, argv, "--update-offset", 0);
+    int updateOffset = argInt(argc, argv, "--update-offset", 0);
+    // 12-06：显式 offset 优先；没传就从 meta.txt 的 update 自动接上（续跑不用手算）。
+    if (updateOffset == 0 && !resumeDir.empty()) {
+        const int mu = readMetaUpdate(resumeDir);
+        if (mu > 0) {
+            updateOffset = mu;
+            std::printf("resume: update offset = %d（从 meta.txt 自动接上）\n", mu);
+        }
+    }
     for (int u = updateOffset + 1; u <= updateOffset + updates; ++u) {
         const int lu = u - updateOffset;  // 本地 update（1..updates）
         rcfg.seed = static_cast<uint64_t>(seed) * 1000003ULL + static_cast<uint64_t>(u);
@@ -1749,16 +1840,16 @@ int cmdTrain(int argc, char** argv) {
             // 快照同时进 recent（滚动）和 archive（几何间隔）。recent 让对手记得
             // 自己最近什么样，archive 防止策略跑偏后再也遇不到早期的自己。
             pool.push(snap, recentCap, archiveCap);
+            // 12-06：池持久化——续跑后要能恢复历史对手，否则 --historical-prob 1.0
+            // 在空池上会退化成纯自对局，训练分布与原进程不同。
+            savePool(pool, outDir);
 
         }
-        // 12-06：每 update 落盘（覆盖同一目录）。原先这段在 evalEvery 块内，
-        // 把 --eval-every 调到 25 后，崩溃最多丢 25 个 update（≈12 小时）。
-        // 现在与评测解耦：最坏只丢 1 个 update。兄弟项目的 --snapshot-every 是同一目的。
-        saveModels(models.actor, models.critic, outDir);
+        saveModels(models.actor, models.critic, outDir, u, mainElo);
         for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
     }
 
-    saveModels(models.actor, models.critic, outDir);
+    saveModels(models.actor, models.critic, outDir, updateOffset + updates, mainElo);
     for (int s = 0; s < 2; ++s) learners[s]->saveOptimizers(outDir);
     std::printf("models saved to %s\n", outDir.c_str());
     return 0;
