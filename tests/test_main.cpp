@@ -788,7 +788,9 @@ void testPaperStrict() {
         mixedSrc.games = 96;
         mixedSrc.seed = 131071;
         mixedSrc.historicalProb = 0.2f;
-        mixedSrc.ruleProb = 0.2f;
+        mixedSrc.ruleProb = 0.1f;
+        mixedSrc.randomProb = 0.05f;
+        mixedSrc.solidProb = 0.15f;
         auto historical = std::make_shared<texas::Snapshot>();
         historical->update = 1;
         historical->actor[0] = sms.actor[0];
@@ -801,8 +803,10 @@ void testPaperStrict() {
         CHECK(mixedStats.vsLatest > 0);
         CHECK(mixedStats.vsRecent + mixedStats.vsArchive > 0);
         CHECK(mixedStats.vsRule > 0);
+        CHECK(mixedStats.vsRandom > 0);
+        CHECK(mixedStats.vsSolid > 0);
         CHECK(mixedStats.vsLatest + mixedStats.vsRecent + mixedStats.vsArchive +
-                  mixedStats.vsRule ==
+                  mixedStats.vsRule + mixedStats.vsRandom + mixedStats.vsSolid ==
               mixedStats.games);
         texas::ppo::assignEpisodeReturns(str[0], 0.999f, 0.95f);
         texas::ppo::assignEpisodeReturns(str[1], 0.999f, 0.95f);

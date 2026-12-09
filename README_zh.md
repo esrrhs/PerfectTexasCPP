@@ -128,7 +128,8 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
   --device mps --mps-rollout --mps-rollout-fp16 \
   --workers 1 --threads 1 --rollout-batch 4096 \
   --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
-  --mixed-opponents --historical-prob 0.20 --rule-prob 0.20 --k-best 8 --league-auto \
+  --mixed-opponents --historical-prob 0.20 --rule-prob 0.10 \
+  --random-prob 0.05 --solid-prob 0.15 --k-best 8 --league-auto \
   --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
   --out ~/models/r70_paper
 ```
@@ -175,7 +176,7 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--ah-net` | 默认开启 | AlphaHoldem 论文严格模式（8.6M 伪孪生，零手工特征；现已默认唯一启用，保留为空操作兼容参数） |
-| `--mixed-opponents` | 关 | 使用 60% 当前自己、20% 历史快照、20% 规则机器人；保留终局奖励和单学习座位 PPO |
+| `--mixed-opponents` | 关 | 混合当前自己、历史快照、Rule、Random、Solid；保留终局奖励和单学习座位 PPO |
 | `--shared-actor` | 关 | 两座位共享 Actor 与 Critic |
 | `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | 网络宽度（论文规模：`1019` 与 `96, 192, 384`） |
 | `--device auto\|cpu\|cuda\|mps` | auto | 训练计算设备 |
