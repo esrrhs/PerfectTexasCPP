@@ -2838,7 +2838,13 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         cfg.paperStrict && cfg.rolloutBatch > 0 &&
         cfg.fixedDeals == nullptr && cfg.initialDeals == nullptr && !cfg.duplicateDeals &&
         forcedSeat < 0 && cfg.fixedOpponent[0] == nullptr && cfg.fixedOpponent[1] == nullptr &&
-        !cfg.mixedFrozen && cfg.policyTemp == 1.0f && !cfg.policyGreedy;
+        !cfg.mixedFrozen && cfg.policyTemp == 1.0f && !cfg.policyGreedy &&
+        cfg.randomProb <= 0.0f && cfg.proProb <= 0.0f && cfg.searchProb <= 0.0f &&
+        cfg.solidProb <= 0.0f && cfg.tightProb <= 0.0f && cfg.trapperProb <= 0.0f &&
+        cfg.sharkProb <= 0.0f && cfg.spammerProb <= 0.0f && cfg.maniacProb <= 0.0f &&
+        cfg.rangerProb <= 0.0f && cfg.folderProb <= 0.0f && cfg.oppCfrProb <= 0.0f &&
+        cfg.selfSharpProb <= 0.0f && cfg.searchOppProb <= 0.0f &&
+        cfg.extraOpponentProb <= 0.0f;
 
     if (useStreamingAh) {
         const int M = std::min(N, cfg.rolloutBatch);
@@ -2854,7 +2860,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             uint8_t oppRole = ROLE_LATEST;
             int oppTier = 0;
             int oppIdx = -1;
-            if (wHist > 0.0f && hasPool) {
+            const float r = u(rng) * wSum;
+            if (hasPool && r < wHist) {
                 oppRole = ROLE_SNAPSHOT;
                 if (cfg.kBest > 0 && !pool->bestIdx.empty()) {
                     const std::vector<int>& bi = pool->bestIdx;
@@ -2879,6 +2886,11 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 oppSeat = (cfg.learnerBBProb == 0.5f)
                               ? static_cast<int>(rng() & 1u)
                               : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
+            } else if (r < wHist + wRule) {
+                oppRole = ROLE_RULE;
+                oppSeat = (cfg.learnerBBProb == 0.5f)
+                              ? static_cast<int>(rng() & 1u)
+                              : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
             }
             for (int seat = 0; seat < 2; ++seat) {
                 if (seat == oppSeat && oppRole != ROLE_LATEST) {
@@ -2897,6 +2909,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             if (oppRole == ROLE_SNAPSHOT) {
                 if (oppTier == 1) ++stats.vsArchive;
                 else ++stats.vsRecent;
+            } else if (oppRole == ROLE_RULE) {
+                ++stats.vsRule;
             } else {
                 ++stats.vsLatest;
             }
@@ -2976,6 +2990,15 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 GameCtx& g = sgs[static_cast<size_t>(i)];
                 if (!g.active) continue;
                 const int seat = g.st.toAct;
+                if (g.role[seat] == ROLE_RULE) {
+                    const Move played = ruleAgentMove(g.st, rng);
+                    applyMove(g.st, played, rng);
+                    ++stats.decisions;
+                    if (played.kind == MK_ALLIN) ++stats.allinDecisions;
+                    if (played.kind == MK_FOLD) ++stats.folds;
+                    if (g.st.terminal()) finishStreamGame(g);
+                    continue;
+                }
                 const nn::Actor* aPtr = &latest.actor[seat];
                 if (g.role[seat] == ROLE_SNAPSHOT && pool != nullptr) {
                     const Snapshot* snap = pool->at(int(g.snapTier[seat]), g.snapIdx[seat]);
