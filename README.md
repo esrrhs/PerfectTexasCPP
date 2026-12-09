@@ -129,7 +129,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
   --workers 1 --threads 1 --rollout-batch 4096 \
   --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
   --mixed-opponents --historical-prob 0.20 --rule-prob 0.10 \
-  --random-prob 0.05 --solid-prob 0.15 --k-best 8 --league-auto \
+  --random-prob 0.05 --solid-prob 0.0 --k-best 8 --league-auto \
   --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
   --out ~/models/r70_paper
 ```
@@ -176,7 +176,7 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 | Argument | Default | Description |
 |---|---|---|
 | `--ah-net` | on (default) | AlphaHoldem paper-strict mode (8.6M pseudo-siamese, zero handcrafted features; always enabled, kept as no-op flag) |
-| `--mixed-opponents` | off | Mix latest self, historical, Rule, Random, and Solid opponents while preserving terminal reward and one-learner-seat PPO |
+| `--mixed-opponents` | off | Mix latest self, historical, Rule, and Random; Solid remains an external evaluation opponent by default |
 | `--shared-actor` | off | Share Actor and Critic across both seats |
 | `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | Network widths (paper scale: `1019` and `96, 192, 384`) |
 | `--device auto\|cpu\|cuda\|mps` | auto | Training device |
