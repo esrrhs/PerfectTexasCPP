@@ -32,6 +32,7 @@
 // 连续多轮 PPO 更新后累积到 42.43 GB 上限就抛 OOM（u12 崩过一次）。
 // 每轮结束调用 emptyCache() 释放缓存池。
 #include <ATen/mps/MPSAllocatorInterface.h>
+#include <malloc/malloc.h>
 #endif
 
 #include "texas/eval.hpp"
@@ -1381,6 +1382,7 @@ int cmdTrain(int argc, char** argv) {
     };
 
     const auto t0 = std::chrono::steady_clock::now();
+    std::array<std::vector<texas::Transition>, 2> rolloutTransitions;
     // R63 P1：续跑时传入全局 update 偏移（链条从 metric_log 末行推导），日志/
     // metric_log/best/Snapshot 用全局编号——否则每次重启计数器从 1 重数，
     // metric_log 里多段运行的行号互相冲突，进度解析和随跑闸门都会失真。
@@ -1413,7 +1415,8 @@ int cmdTrain(int argc, char** argv) {
             }
         }
         const auto tIter0 = std::chrono::steady_clock::now();
-        std::array<std::vector<texas::Transition>, 2> tr;
+        auto& tr = rolloutTransitions;
+        for (auto& transitions : tr) transitions.clear();
         texas::RolloutStats stats;
         if (workers == 1) {
             texas::collectRollout(models, pool.empty() ? nullptr : &pool, rcfg, tr, stats);
@@ -1508,18 +1511,13 @@ int cmdTrain(int argc, char** argv) {
             for (int s = 0; s < 2; ++s) {
                 if (!tr[s].empty()) texas::ppo::assignEpisodeReturns(tr[s], pcfg.gamma, pcfg.lambda);
             }
-            std::vector<texas::Transition> merged;
-            merged.reserve(totalSamples);
-            for (int s = 0; s < 2; ++s) {
-                merged.insert(merged.end(), std::make_move_iterator(tr[s].begin()),
-                              std::make_move_iterator(tr[s].end()));
-                tr[s].clear();
-                tr[s].shrink_to_fit();
-            }
-            if (!merged.empty()) {
-                texas::buildBatch(merged, batches[0], 1e-6f, /*ahOnly=*/true);
-                merged.clear();
-                merged.shrink_to_fit();
+            if (totalSamples > tr[0].capacity()) tr[0].reserve(totalSamples);
+            tr[0].insert(tr[0].end(), std::make_move_iterator(tr[1].begin()),
+                         std::make_move_iterator(tr[1].end()));
+            tr[1].clear();
+            if (!tr[0].empty()) {
+                texas::buildBatch(tr[0], batches[0], 1e-6f, /*ahOnly=*/true);
+                tr[0].clear();
                 sts[0] = learners[0]->update(batches[0]);
                 hasBatch[0] = true;
                 statDiv = 1;
@@ -1941,6 +1939,13 @@ int cmdTrain(int argc, char** argv) {
         if (device.type() == torch::kMPS) {
             at::mps::getIMPSAllocator()->emptyCache();
         }
+#endif
+        for (auto& transitions : tr) transitions.clear();
+        for (auto& batch : batches) batch = texas::BatchTensors{};
+#ifdef __APPLE__
+        // Darwin malloc 通常会保留大规模 PPO 临时缓冲释放出的脏页。每轮主动请求
+        // 回收可释放页，避免 MPS emptyCache 之外的 CPU Malloc Small 单调增长。
+        malloc_zone_pressure_relief(malloc_default_zone(), 0);
 #endif
     }
 

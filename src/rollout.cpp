@@ -2951,19 +2951,25 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         };
         std::vector<Group> groups;
         groups.reserve(16);
+        size_t groupCount = 0;
 
         while (sRemaining > 0) {
-            groups.clear();
+            groupCount = 0;
             auto addToGroup = [&](const nn::Actor* aPtr, int slotIdx) {
-                for (auto& gr : groups) {
-                    if (gr.actor->get() == aPtr->get()) {
-                        gr.idx.push_back(slotIdx);
+                for (size_t gi = 0; gi < groupCount; ++gi) {
+                    if (groups[gi].actor->get() == aPtr->get()) {
+                        groups[gi].idx.push_back(slotIdx);
                         return;
                     }
                 }
-                groups.push_back(Group{aPtr, {}});
-                groups.back().idx.reserve(static_cast<size_t>(M));
-                groups.back().idx.push_back(slotIdx);
+                if (groupCount == groups.size()) {
+                    groups.push_back(Group{aPtr, {}});
+                    groups.back().idx.reserve(static_cast<size_t>(M));
+                } else {
+                    groups[groupCount].actor = aPtr;
+                    groups[groupCount].idx.clear();
+                }
+                groups[groupCount++].idx.push_back(slotIdx);
             };
 
             for (int i = 0; i < M; ++i) {
@@ -2978,7 +2984,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 addToGroup(aPtr, i);
             }
 
-            for (const auto& gr : groups) {
+            for (size_t gi = 0; gi < groupCount; ++gi) {
+                const auto& gr = groups[gi];
                 const int64_t B = static_cast<int64_t>(gr.idx.size());
                 if (B == 0) continue;
                 for (int64_t i = 0; i < B; ++i) {
@@ -2986,12 +2993,19 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                     encodeAhTensors(g.st, pCardBuf + i * kCardTensor, pActBuf + i * kActTensor,
                                     pMaskBuf + i * kNumActions);
                 }
-                torch::Tensor cView = cardBuf.narrow(0, 0, B);
-                torch::Tensor aView = actBuf.narrow(0, 0, B);
-                torch::Tensor mView = maskBuf.narrow(0, 0, B);
+                int64_t inferB = B;
+                if (gRolloutDevInfer.dev.type() != torch::kCPU && B >= cfg.mpsMinBatch) {
+                    int64_t bucket = static_cast<int64_t>(cfg.mpsMinBatch);
+                    while (bucket < B) bucket *= 2;
+                    inferB = std::min<int64_t>(bucket, M);
+                }
+                torch::Tensor cView = cardBuf.narrow(0, 0, inferB);
+                torch::Tensor aView = actBuf.narrow(0, 0, inferB);
+                torch::Tensor mView = maskBuf.narrow(0, 0, inferB);
 
-                torch::Tensor logits =
+                torch::Tensor logitsAll =
                     forwardAhCached(*gr.actor, cView, aView, mView, cfg.mpsMinBatch);
+                torch::Tensor logits = logitsAll.narrow(0, 0, B);
                 const float* pLogits = logits.data_ptr<float>();
 
                 torch::Tensor values;

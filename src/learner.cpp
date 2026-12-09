@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
 #include <tuple>
 
 namespace texas {
@@ -159,10 +160,28 @@ void evalCriticBatched(const nn::Critic& critic, const torch::Device& device,
     torch::NoGradGuard ng;
     nn::Critic evalNet = critic;
     const bool useHalf = fp16 && device.type() != torch::kCPU;
+    struct HalfCriticCache {
+        std::mutex mutex;
+        const nn::CriticImpl* source = nullptr;
+        nn::Critic critic;
+    };
+    static HalfCriticCache halfCache;
+    std::unique_lock<std::mutex> halfLock;
     if (useHalf) {
-        evalNet = nn::cloneCritic(critic);
-        evalNet->to(device, torch::kFloat16);
-        evalNet->eval();
+        halfLock = std::unique_lock<std::mutex>(halfCache.mutex);
+        if (halfCache.source != critic.get() || !halfCache.critic) {
+            halfCache.critic = nn::cloneCritic(critic);
+            halfCache.critic->to(device, torch::kFloat16);
+            halfCache.source = critic.get();
+        } else {
+            const auto src = critic->parameters();
+            auto dst = halfCache.critic->parameters();
+            for (size_t i = 0; i < dst.size() && i < src.size(); ++i) {
+                dst[i].data().copy_(src[i].data());
+            }
+        }
+        halfCache.critic->eval();
+        evalNet = halfCache.critic;
     } else {
         evalNet->eval();
     }
@@ -179,13 +198,16 @@ void evalCriticBatched(const nn::Critic& critic, const torch::Device& device,
             std::copy(t.cardT.begin(), t.cardT.end(), pCard + i * kCardTensor);
             std::copy(t.actT.begin(), t.actT.end(), pAct + i * kActTensor);
         }
-        torch::Tensor c = cardBuf.narrow(0, 0, cur);
-        torch::Tensor a = actBuf.narrow(0, 0, cur);
+        const int64_t inferB = device.type() == torch::kCPU ? cur : bs;
+        torch::Tensor c = cardBuf.narrow(0, 0, inferB);
+        torch::Tensor a = actBuf.narrow(0, 0, inferB);
         if (device.type() != torch::kCPU) {
             c = c.to(device, useHalf ? torch::kFloat16 : torch::kFloat32);
             a = a.to(device, useHalf ? torch::kFloat16 : torch::kFloat32);
         }
-        torch::Tensor v = evalNet->forwardAh(c, a).squeeze(-1).to(torch::kCPU, torch::kFloat32);
+        torch::Tensor v =
+            evalNet->forwardAh(c, a).squeeze(-1).narrow(0, 0, cur).to(torch::kCPU,
+                                                                         torch::kFloat32);
         const float* pv = v.data_ptr<float>();
         for (int64_t i = 0; i < cur; ++i) {
             const float val = pv[i];
@@ -338,6 +360,9 @@ ppo::Stats Learner::update(BatchTensors& batch) {
 
     const int64_t mbSize = std::min<int64_t>(config.minibatch, N);
     const int64_t nBatches = (N + mbSize - 1) / mbSize;
+    const bool fixedDeviceShape =
+        device.type() != torch::kCPU && config.ruleCoef <= 0.0f &&
+        config.teacherCoef <= 0.0f && (anchor == nullptr || config.anchorCoef <= 0.0f);
 
     Acc pgAcc, vAcc, entAcc, klAcc, clipAcc, teaAcc, teaMaxAcc, teaEntAcc;
     Acc auxAcc, auxMaeAcc, auxPredAcc, auxLabAcc;
@@ -348,7 +373,8 @@ ppo::Stats Learner::update(BatchTensors& batch) {
 
     for (int epoch = 0; epoch < config.epochs; ++epoch) {
         torch::Tensor indices = torch::randperm(
-            N, torch::TensorOptions().dtype(torch::kLong).device(device));
+            N, torch::TensorOptions().dtype(torch::kLong).device(
+                   fixedDeviceShape ? torch::kCPU : device));
         Acc epochKLAcc;
         int epochSamples = 0;
 
@@ -357,6 +383,22 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             const int64_t end = std::min(start + mbSize, N);
             const int64_t curB = end - start;
             torch::Tensor mbIdx = indices.slice(0, start, end);
+            torch::Tensor sampleWeight;
+            if (fixedDeviceShape && curB < mbSize) {
+                const torch::Tensor pad =
+                    mbIdx.slice(0, curB - 1, curB).expand({mbSize - curB});
+                mbIdx = torch::cat({mbIdx, pad}, 0);
+                sampleWeight =
+                    torch::cat({torch::ones({curB}, torch::kFloat32),
+                                torch::zeros({mbSize - curB}, torch::kFloat32)},
+                               0)
+                        .to(device) /
+                    static_cast<float>(curB);
+            }
+            if (fixedDeviceShape) mbIdx = mbIdx.to(device);
+            auto weightedMean = [&](const torch::Tensor& value) {
+                return sampleWeight.defined() ? (value * sampleWeight).sum() : value.mean();
+            };
 
             torch::Tensor actMb = B.actions.index_select(0, mbIdx);
             torch::Tensor oldLogpMb = B.oldLogp.index_select(0, mbIdx);
@@ -375,7 +417,7 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             torch::Tensor logRatio = curLogp - oldLogpMb;
             torch::Tensor ratio = torch::exp(logRatio);
             torch::Tensor approxKL = torch::nan_to_num((ratio - 1.0f) - logRatio, 0.0);
-            epochKLAcc.add(approxKL.mean(), double(curB));
+            epochKLAcc.add(weightedMean(approxKL), double(curB));
             epochSamples += static_cast<int>(curB);
 
             torch::Tensor surr1 = ratio * advMb;
@@ -395,9 +437,9 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                     torch::clamp(ratio, 1.0f - config.clip, config.trinalDelta1) * advMb;
                 surr = torch::where(neg, torch::max(surr, dual), surr);
             }
-            torch::Tensor pgLoss = -surr.mean();
+            torch::Tensor pgLoss = -weightedMean(surr);
             torch::Tensor entropy =
-                -(probs * torch::nan_to_num(logProbs, 0.0)).sum(1).mean();
+                -weightedMean((probs * torch::nan_to_num(logProbs, 0.0)).sum(1));
             torch::Tensor actorLoss = pgLoss - config.entCoef * entropy;
 
             // ---- 状态条件信任域 ----
@@ -480,7 +522,8 @@ ppo::Stats Learner::update(BatchTensors& batch) {
                 torch::Tensor copp = B.contribOpp.index_select(0, mbIdx);
                 vTarget = torch::clamp(retMb, -cme, copp);
             }
-            torch::Tensor vLoss = config.vfCoef * 0.5f * (values - vTarget).pow(2).mean();
+            torch::Tensor vLoss =
+                config.vfCoef * 0.5f * weightedMean((values - vTarget).pow(2));
 
             criticOpt->zero_grad();
             vLoss.backward();
@@ -495,10 +538,13 @@ ppo::Stats Learner::update(BatchTensors& batch) {
             vAcc.add(vLoss, double(curB));
             vTotal += static_cast<int>(curB);
             entAcc.add(entropy, double(curB));
-            klAcc.add(approxKL.mean(), double(curB));
+            klAcc.add(weightedMean(approxKL), double(curB));
             torch::Tensor clipped =
                 ((ratio > 1.0f + config.clip) | (ratio < 1.0f - config.clip)).to(torch::kFloat32);
-            clipAcc.add(clipped.sum(), 1.0);
+            clipAcc.add(sampleWeight.defined()
+                            ? (clipped * sampleWeight).sum() * static_cast<float>(curB)
+                            : clipped.sum(),
+                        1.0);
             total += static_cast<int>(curB);
         }
 
