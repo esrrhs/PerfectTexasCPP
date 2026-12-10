@@ -127,7 +127,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
   --gamma 0.999 --gae-lambda 0.95 \
   --device mps --mps-rollout --mps-rollout-fp16 \
   --workers 1 --threads 1 --rollout-batch 4096 \
-  --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
+  --games 64000 --minibatch 16384 --epochs 1 --updates 50000 \
   --historical-prob 1.0 --rule-prob 0 --random-prob 0 --solid-prob 0 \
   --k-best 8 --league-auto \
   --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
