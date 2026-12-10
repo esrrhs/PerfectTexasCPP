@@ -118,18 +118,18 @@ ctest --test-dir build --output-on-failure
 
 ## 使用指南
 
-### 启动训练（AlphaHoldem 核心 + 混合对手联赛 + GPU 全链路加速）
+### 启动训练（AlphaHoldem 论文严格模式 + GPU 全链路加速）
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
   --ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0.01 \
+  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 \
   --gamma 0.999 --gae-lambda 0.95 \
   --device mps --mps-rollout --mps-rollout-fp16 \
   --workers 1 --threads 1 --rollout-batch 4096 \
   --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
-  --mixed-opponents --historical-prob 0.20 --rule-prob 0.10 \
-  --random-prob 0.05 --solid-prob 0.0 --k-best 8 --league-auto \
+  --historical-prob 1.0 --rule-prob 0 --random-prob 0 --solid-prob 0 \
+  --k-best 8 --league-auto \
   --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
   --out ~/models/r70_paper
 ```
@@ -176,7 +176,7 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--ah-net` | 默认开启 | AlphaHoldem 论文严格模式（8.6M 伪孪生，零手工特征；现已默认唯一启用，保留为空操作兼容参数） |
-| `--mixed-opponents` | 关 | 混合当前自己、历史快照、Rule、Random；Solid 默认只作为外部评估对手 |
+| `--mixed-opponents` | 关 | 实验性偏离：混合当前/历史/脚本对手；论文对齐时保持关闭 |
 | `--shared-actor` | 关 | 两座位共享 Actor 与 Critic |
 | `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | 网络宽度（论文规模：`1019` 与 `96, 192, 384`） |
 | `--device auto\|cpu\|cuda\|mps` | auto | 训练计算设备 |
