@@ -118,7 +118,7 @@ ctest --test-dir build --output-on-failure
 
 ## 使用指南
 
-### 启动训练（论文严格模式 + GPU 全链路加速）
+### 启动训练（AlphaHoldem 论文严格模式 + GPU 全链路加速）
 
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
@@ -127,8 +127,9 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
   --gamma 0.999 --gae-lambda 0.95 \
   --device mps --mps-rollout --mps-rollout-fp16 \
   --workers 1 --threads 1 --rollout-batch 4096 \
-  --games 54000 --minibatch 16384 --epochs 1 --updates 50000 \
-  --historical-prob 1.0 --k-best 8 --league-auto \
+  --games 64000 --minibatch 16384 --epochs 1 --updates 50000 \
+  --historical-prob 1.0 --rule-prob 0 --random-prob 0 --solid-prob 0 \
+  --k-best 8 --league-auto \
   --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
   --out ~/models/r70_paper
 ```
@@ -175,6 +176,7 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--ah-net` | 默认开启 | AlphaHoldem 论文严格模式（8.6M 伪孪生，零手工特征；现已默认唯一启用，保留为空操作兼容参数） |
+| `--mixed-opponents` | 关 | 实验性偏离：混合当前/历史/脚本对手；论文对齐时保持关闭 |
 | `--shared-actor` | 关 | 两座位共享 Actor 与 Critic |
 | `--hidden N` / `--conv-w1/2/3 N` | 256 / 16,32,64 | 网络宽度（论文规模：`1019` 与 `96, 192, 384`） |
 | `--device auto\|cpu\|cuda\|mps` | auto | 训练计算设备 |
@@ -187,7 +189,7 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 | `--lr F` / `--clip F` / `--entropy F` | 1e-3 / 0.2 / 0.01 | Adam 学习率、PPO 裁剪 ε、熵系数（论文：`3e-4` / `0.2` / `0`） |
 | `--trinal-clip F` / `--value-clip` | 0 / 关 | Trinal-Clip δ1（`3`）与双方投入筹码价值截断 |
 | `--gamma F` / `--gae-lambda F` | 0.999 / 0.95 | 折扣因子与 GAE λ |
-| `--historical-prob F` / `--k-best K` | 0.30 / 8 | 历史对手比例（严格模式强制 `1.0`）与 Elo 前 K |
+| `--historical-prob F` / `--rule-prob F` / `--k-best K` | 0.30 / 0.15 / 8 | 历史/规则对手比例（默认严格模式把历史强制为 `1.0`）与 Elo 前 K |
 | `--league-auto` / `--league-rr-hands N` | 关 / 200 | 全池循环赛 Elo 更新及每对手数 |
 | `--eval-every N` / `--eval-games N` | 10 / 512 | 定期内部评估间隔与手数 |
 | `--save-every N` | 1 | 检查点保存间隔（`0` 为不落盘，用于基准测试） |

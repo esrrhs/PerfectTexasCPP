@@ -784,6 +784,30 @@ void testPaperStrict() {
             if (std::abs(t.value) > 1e-6f) anyNonZeroVal = true;
         }
         CHECK(anyNonZeroVal);
+        texas::RolloutConfig mixedSrc = src;
+        mixedSrc.games = 96;
+        mixedSrc.seed = 131071;
+        mixedSrc.historicalProb = 0.2f;
+        mixedSrc.ruleProb = 0.1f;
+        mixedSrc.randomProb = 0.05f;
+        mixedSrc.solidProb = 0.15f;
+        auto historical = std::make_shared<texas::Snapshot>();
+        historical->update = 1;
+        historical->actor[0] = sms.actor[0];
+        historical->actor[1] = sms.actor[1];
+        pool.push(historical, 4, 4);
+        std::array<std::vector<texas::Transition>, 2> mixedTr;
+        texas::RolloutStats mixedStats;
+        texas::collectRollout(sms, &pool, mixedSrc, mixedTr, mixedStats);
+        CHECK(mixedStats.games == 96);
+        CHECK(mixedStats.vsLatest > 0);
+        CHECK(mixedStats.vsRecent + mixedStats.vsArchive > 0);
+        CHECK(mixedStats.vsRule > 0);
+        CHECK(mixedStats.vsRandom > 0);
+        CHECK(mixedStats.vsSolid > 0);
+        CHECK(mixedStats.vsLatest + mixedStats.vsRecent + mixedStats.vsArchive +
+                  mixedStats.vsRule + mixedStats.vsRandom + mixedStats.vsSolid ==
+              mixedStats.games);
         texas::ppo::assignEpisodeReturns(str[0], 0.999f, 0.95f);
         texas::ppo::assignEpisodeReturns(str[1], 0.999f, 0.95f);
         std::vector<texas::Transition> merged = str[0];

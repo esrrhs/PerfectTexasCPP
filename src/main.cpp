@@ -108,7 +108,8 @@ void usage() {
         "                     [--out DIR] [--resume DIR] [--threads N] [--workers N]\n"
         "                     [--device auto|cpu|cuda|mps] [--mps-rollout] [--mps-rollout-fp16]\n"
         "                     [--rollout-batch N] [--mps-min-batch N] [--minibatch N] [--epochs N]\n"
-        "                     [--shared-actor] [--historical-prob F] [--k-best K] [--league-auto]\n"
+        "                     [--shared-actor] [--mixed-opponents] [--historical-prob F]\n"
+        "                     [--rule-prob F] [--k-best K] [--league-auto]\n"
         "                     [--eval-every N] [--eval-games N] [--league-rr-hands N]\n"
         "                     [--save-every N] [--max-raises N] [--seed N]\n"
         "  perfecttexas eval  --resume DIR [--ensemble DIR]... [--vs rule|random|pro|search|solid|mix|self]\n"
@@ -153,6 +154,8 @@ void usage() {
         "                  MPS 上反而更慢，默认 minibatch 因此按设备取 512（CPU 仍是 128）\n"
         "  --freeze-opponent DIR 只用该检查点当对手，训练 best response（关掉联赛）\n"
         "  --freeze-temp F / --freeze-greedy  冻结对手侧的动作提取（默认同训练）\n"
+        "  --mixed-opponents  混合当前策略、历史快照与脚本对手；\n"
+        "                     配比由下列概率控制，其余局数打当前自己\n"
         "  --league F      一局里对手是历史快照的概率（默认 0.30）\n"
         "  --rule-prob F   一局里对手是规则机器人的概率（默认 0.15）\n"
         "  --random-prob F 一局里对手是均匀随机的概率（默认 0.05）\n"
@@ -1207,6 +1210,7 @@ int cmdTrain(int argc, char** argv) {
     // minibatch / updates / games 的论文配方仍由命令行显式给出，不动。
     // ================================================================
     const bool paperStrict = true;
+    const bool mixedOpponents = hasFlag(argc, argv, "--mixed-opponents");
     if (paperStrict) {
         rcfg.paperStrict = true;
         // 性能优化：rollout 阶段跳过逐步骤 critic 前向，改在采样后用大 batch 在设备上批量算完。
@@ -1227,10 +1231,14 @@ int cmdTrain(int argc, char** argv) {
         // 2) critic 不吃 108 维开天眼 extra（对手底牌 + 完美信息胜率）
         rcfg.criticOracleExtra = false;
         rcfg.oracleExact = false;
-        // 3) 训练池只有 K-Best 历史版本；脚本 / 搜索 / 教师 / 冻结对手全清
-        rcfg.historicalProb = 1.0f;
-        rcfg.ruleProb = rcfg.randomProb = rcfg.proProb = rcfg.searchProb = 0.0f;
-        rcfg.solidProb = rcfg.tightProb = rcfg.trapperProb = rcfg.sharkProb = 0.0f;
+        // 3) 默认保留论文严格 K-Best；mixed-opponents 时改成「当前自己 /
+        // 历史快照 / Rule / Random / Solid」混合，避免封闭自博弈形成可被固定基线剥削的策略环。
+        if (!mixedOpponents) rcfg.historicalProb = 1.0f;
+        if (!mixedOpponents) {
+            rcfg.ruleProb = rcfg.randomProb = rcfg.solidProb = 0.0f;
+        }
+        rcfg.proProb = rcfg.searchProb = 0.0f;
+        rcfg.tightProb = rcfg.trapperProb = rcfg.sharkProb = 0.0f;
         rcfg.spammerProb = rcfg.maniacProb = rcfg.rangerProb = 0.0f;
         rcfg.oppCfrProb = rcfg.folderProb = rcfg.selfSharpProb = 0.0f;
         rcfg.searchOppProb = rcfg.expertProb = 0.0f;
@@ -1250,13 +1258,28 @@ int cmdTrain(int argc, char** argv) {
         pcfg.teacherCoef = pcfg.ruleCoef = 0.0f;
         pcfg.auxEquityCoef = pcfg.oppModelCoef = pcfg.anchorCoef = 0.0f;
         // 退火端点也要归零，否则训练循环会把熵 / 教师系数重新写回去
-        pcfg.entCoef = 0.0f;
-        entropy0 = entropyFinal = 0.0f;
+        if (!mixedOpponents) {
+            pcfg.entCoef = 0.0f;
+            entropy0 = entropyFinal = 0.0f;
+        }
         teacherCoef0 = 0.0f;
-        std::printf("paper-strict: ON (--ah-net) | reward=game-only gamma-return"
-                    " | loss=Ltcp+Ltcv | aux/teacher/rule/anchor/entropy=0"
-                    " | scripts=0 | historical=1.0 | critic-extra=zeroed"
-                    " | one learner seat/hand\n");
+        if (mixedOpponents) {
+            const float mixedSelfProb =
+                std::max(0.0f, 1.0f - rcfg.historicalProb - rcfg.ruleProb -
+                                     rcfg.randomProb - rcfg.solidProb);
+            std::printf("paper-strict: ON (--ah-net) | reward=game-only gamma-return"
+                        " | loss=Ltcp+Ltcv | aux/teacher/anchor=0"
+                        " | mixed opponents: latest=%.2f historical=%.2f rule=%.2f"
+                        " random=%.2f solid=%.2f"
+                        " | entropy=%.3f | critic-extra=zeroed | one learner seat/hand\n",
+                        mixedSelfProb, rcfg.historicalProb, rcfg.ruleProb,
+                        rcfg.randomProb, rcfg.solidProb, double(pcfg.entCoef));
+        } else {
+            std::printf("paper-strict: ON (--ah-net) | reward=game-only gamma-return"
+                        " | loss=Ltcp+Ltcv | aux/teacher/rule/anchor/entropy=0"
+                        " | scripts=0 | historical=1.0 | critic-extra=zeroed"
+                        " | one learner seat/hand\n");
+        }
     }
 
     // 加注次数上限：0 = 无上限，和 ACPC 一致。非 0 时退回旧版"每街 N 次"的口径。

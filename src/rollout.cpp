@@ -1656,12 +1656,13 @@ namespace {
 // 对随机手牌的胜率：翻前用 169 类表（精确），翻后用蒙特卡洛。
 // 这是"胜率机器人"的核心——比只看当前五张牌百分位的规则机器人更接近
 // 真实胜率，尤其不会把花听/顺听当成空气牌。
-float equityVsRandom(const HUState& s, int seat, int iters) {
+float equityVsRandom(const HUState& s, int seat, int iters, Rng* rngOverride = nullptr) {
     if (s.boardN <= 0) {
         return float(StrengthModel::instance().preflopEquity(
             static_cast<Card>(s.hole[seat][0]), static_cast<Card>(s.hole[seat][1])));
     }
-    static thread_local Rng rng(0x7f4a7c15ULL);
+    static thread_local Rng fallback(0x7f4a7c15ULL);
+    Rng& rng = rngOverride != nullptr ? *rngOverride : fallback;
     HUState hidden;
     double acc = 0.0;
     for (int it = 0; it < iters; ++it) {
@@ -1760,7 +1761,7 @@ Move proAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 32);
+    const float eq = equityVsRandom(s, me, 32, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
     const float jitter = u(rng);
 
@@ -1859,7 +1860,7 @@ Move solidAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 24);
+    const float eq = equityVsRandom(s, me, 24, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
     const float j = (u(rng) - 0.5f) * 0.05f;  // ±2.5% 抖动，避免完全确定
 
@@ -1958,7 +1959,7 @@ Move rangerAgentMove(const HUState& s, Rng& rng, float airShare) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eqRaw = equityVsRandom(s, me, 16);
+    const float eqRaw = equityVsRandom(s, me, 16, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
     const float j = (u(rng) - 0.5f) * 0.04f;  // ±2% 抖动，避免完全确定
 
@@ -2066,7 +2067,7 @@ Move tightAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 32);
+    const float eq = equityVsRandom(s, me, 32, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
     const float j = (u(rng) - 0.5f) * 0.03f;  // ±1.5% 抖动
 
@@ -2168,7 +2169,7 @@ Move trapperAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 32);
+    const float eq = equityVsRandom(s, me, 32, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
     const float j = (u(rng) - 0.5f) * 0.03f;
 
@@ -2413,7 +2414,7 @@ Move spammerAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 24);
+    const float eq = equityVsRandom(s, me, 24, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
 
     auto checkCall = [&](Move& out) {
@@ -2488,7 +2489,7 @@ Move folderAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 24);
+    const float eq = equityVsRandom(s, me, 24, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
 
     auto checkCall = [&](Move& out) {
@@ -2571,7 +2572,7 @@ Move maniacAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 24);
+    const float eq = equityVsRandom(s, me, 24, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
 
     auto checkCall = [&](Move& out) {
@@ -2665,7 +2666,7 @@ Move blufferAgentMove(const HUState& s, Rng& rng) {
     const int me = s.toAct;
     const int need = toCall(s, me);
     const int pot = s.pot();
-    const float eq = equityVsRandom(s, me, 24);
+    const float eq = equityVsRandom(s, me, 24, &rng);
     std::uniform_real_distribution<float> u(0.0f, 1.0f);
 
     auto checkCall = [&](Move& out) {
@@ -2838,7 +2839,13 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
         cfg.paperStrict && cfg.rolloutBatch > 0 &&
         cfg.fixedDeals == nullptr && cfg.initialDeals == nullptr && !cfg.duplicateDeals &&
         forcedSeat < 0 && cfg.fixedOpponent[0] == nullptr && cfg.fixedOpponent[1] == nullptr &&
-        !cfg.mixedFrozen && cfg.policyTemp == 1.0f && !cfg.policyGreedy;
+        !cfg.mixedFrozen && cfg.policyTemp == 1.0f && !cfg.policyGreedy &&
+        cfg.proProb <= 0.0f && cfg.searchProb <= 0.0f &&
+        cfg.tightProb <= 0.0f && cfg.trapperProb <= 0.0f &&
+        cfg.sharkProb <= 0.0f && cfg.spammerProb <= 0.0f && cfg.maniacProb <= 0.0f &&
+        cfg.rangerProb <= 0.0f && cfg.folderProb <= 0.0f && cfg.oppCfrProb <= 0.0f &&
+        cfg.selfSharpProb <= 0.0f && cfg.searchOppProb <= 0.0f &&
+        cfg.extraOpponentProb <= 0.0f;
 
     if (useStreamingAh) {
         const int M = std::min(N, cfg.rolloutBatch);
@@ -2854,7 +2861,8 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             uint8_t oppRole = ROLE_LATEST;
             int oppTier = 0;
             int oppIdx = -1;
-            if (wHist > 0.0f && hasPool) {
+            const float r = u(rng) * wSum;
+            if (hasPool && r < wHist) {
                 oppRole = ROLE_SNAPSHOT;
                 if (cfg.kBest > 0 && !pool->bestIdx.empty()) {
                     const std::vector<int>& bi = pool->bestIdx;
@@ -2879,6 +2887,21 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 oppSeat = (cfg.learnerBBProb == 0.5f)
                               ? static_cast<int>(rng() & 1u)
                               : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
+            } else if (r < wHist + wRule) {
+                oppRole = ROLE_RULE;
+                oppSeat = (cfg.learnerBBProb == 0.5f)
+                              ? static_cast<int>(rng() & 1u)
+                              : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
+            } else if (r < wHist + wRule + wRand) {
+                oppRole = ROLE_RANDOM;
+                oppSeat = (cfg.learnerBBProb == 0.5f)
+                              ? static_cast<int>(rng() & 1u)
+                              : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
+            } else if (r < wHist + wRule + wRand + wSolid) {
+                oppRole = ROLE_SOLID;
+                oppSeat = (cfg.learnerBBProb == 0.5f)
+                              ? static_cast<int>(rng() & 1u)
+                              : ((u(rng) < cfg.learnerBBProb) ? 0 : 1);
             }
             for (int seat = 0; seat < 2; ++seat) {
                 if (seat == oppSeat && oppRole != ROLE_LATEST) {
@@ -2897,6 +2920,12 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             if (oppRole == ROLE_SNAPSHOT) {
                 if (oppTier == 1) ++stats.vsArchive;
                 else ++stats.vsRecent;
+            } else if (oppRole == ROLE_RULE) {
+                ++stats.vsRule;
+            } else if (oppRole == ROLE_RANDOM) {
+                ++stats.vsRandom;
+            } else if (oppRole == ROLE_SOLID) {
+                ++stats.vsSolid;
             } else {
                 ++stats.vsLatest;
             }
@@ -2976,6 +3005,35 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 GameCtx& g = sgs[static_cast<size_t>(i)];
                 if (!g.active) continue;
                 const int seat = g.st.toAct;
+                if (g.role[seat] == ROLE_RULE || g.role[seat] == ROLE_RANDOM ||
+                    g.role[seat] == ROLE_SOLID) {
+                    Move played;
+                    if (g.role[seat] == ROLE_RULE) {
+                        played = ruleAgentMove(g.st, rng);
+                    } else if (g.role[seat] == ROLE_SOLID) {
+                        played = solidAgentMove(g.st, rng);
+                    } else {
+                        LegalMove lm[kNumActions];
+                        const int n = legalMoves(g.st, lm);
+                        if (n <= 0) {
+                            finishStreamGame(g);
+                            continue;
+                        }
+                        const int pick = static_cast<int>(rng() % static_cast<size_t>(n));
+                        played = lm[pick].mv;
+                        if (played.kind == MK_RAISE &&
+                            lm[pick].toHi > static_cast<int>(played.to)) {
+                            played.to = static_cast<int16_t>(
+                                amountInBand(int(played.to), lm[pick].toHi, uu(rng)));
+                        }
+                    }
+                    applyMove(g.st, played, rng);
+                    ++stats.decisions;
+                    if (played.kind == MK_ALLIN) ++stats.allinDecisions;
+                    if (played.kind == MK_FOLD) ++stats.folds;
+                    if (g.st.terminal()) finishStreamGame(g);
+                    continue;
+                }
                 const nn::Actor* aPtr = &latest.actor[seat];
                 if (g.role[seat] == ROLE_SNAPSHOT && pool != nullptr) {
                     const Snapshot* snap = pool->at(int(g.snapTier[seat]), g.snapIdx[seat]);
