@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 # 固定 LibTorch 2.5.1：与 README「构建与测试」和本机验证过的版本一致。
-# 注意：不要改成 pip install torch——最新版 torch 要求 C++20，本项目是 C++17。
+# 项目按 C++20 构建；固定 LibTorch 以保持 CI 依赖可复现。
 jobs:
   test:
     name: ${{ matrix.name }}

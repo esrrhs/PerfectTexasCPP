@@ -1,14 +1,14 @@
 # PerfectTexasCPP
 
 [![CI](https://github.com/esrrhs/PerfectTexasCPP/actions/workflows/ci.yml/badge.svg)](https://github.com/esrrhs/PerfectTexasCPP/actions/workflows/ci.yml)
-[![Language](https://img.shields.io/badge/language-C%2B%2B17-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B17)
+[![Language](https://img.shields.io/badge/language-C%2B%2B20-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B20)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/esrrhs/PerfectTexasCPP)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/esrrhs/PerfectTexasCPP)](https://github.com/esrrhs/PerfectTexasCPP/commits/main)
 
 [**English**](README.md) | [**中文说明**](README_zh.md)
 
-**PerfectTexasCPP** is an end-to-end self-play reinforcement learning engine for **Heads-Up No-Limit Hold'em (200BB)** implemented natively in **pure C++17 + LibTorch** — zero Python in the training or inference loop. It implements **AlphaHoldem (AAAI-22)** (*High-Performance Artificial Intelligence for Heads-Up No-Limit Poker via End-to-End Reinforcement Learning*): end-to-end tensor state representation, an 8.6M-parameter pseudo-siamese network, Trinal-Clip PPO, and K-Best Self-Play, with full GPU acceleration (Apple MPS / CUDA), automatic checkpoint resumption, periodic anchor evaluation, and live training-curve plotting.
+**PerfectTexasCPP** is an end-to-end self-play reinforcement learning engine for **Heads-Up No-Limit Hold'em (200BB)** implemented natively in **pure C++20 + LibTorch** — zero Python in the training or inference loop. It implements **AlphaHoldem (AAAI-22)** (*High-Performance Artificial Intelligence for Heads-Up No-Limit Poker via End-to-End Reinforcement Learning*): end-to-end tensor state representation, an 8.6M-parameter pseudo-siamese network, Trinal-Clip PPO, and K-Best Self-Play, with full GPU acceleration (Apple MPS / CUDA), automatic checkpoint resumption, periodic anchor evaluation, and live training-curve plotting.
 
 ---
 
@@ -99,7 +99,7 @@ On **Apple M1 Pro (10-core CPU, 32 GiB RAM, 16-core GPU)** under a half-system r
 
 ## Build & Test
 
-Requirements: C++17 compiler, CMake ≥ 3.16, LibTorch 2.5.1, libcurl.
+Requirements: C++20 compiler, CMake ≥ 3.16, LibTorch 2.5.1, libcurl.
 
 ```bash
 # Install LibTorch (macOS arm64 example; use the matching official package on Linux/CUDA)

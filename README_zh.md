@@ -1,14 +1,14 @@
 # PerfectTexasCPP
 
 [![CI](https://github.com/esrrhs/PerfectTexasCPP/actions/workflows/ci.yml/badge.svg)](https://github.com/esrrhs/PerfectTexasCPP/actions/workflows/ci.yml)
-[![Language](https://img.shields.io/badge/language-C%2B%2B17-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B17)
+[![Language](https://img.shields.io/badge/language-C%2B%2B20-blue.svg)](https://en.wikipedia.org/wiki/C%2B%2B20)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)](https://github.com/esrrhs/PerfectTexasCPP)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/esrrhs/PerfectTexasCPP)](https://github.com/esrrhs/PerfectTexasCPP/commits/main)
 
 [**English**](README.md) | [**中文说明**](README_zh.md)
 
-**PerfectTexasCPP** 是单挑无限注德州扑克（Heads-Up No-Limit Hold'em，200BB）的端到端自对局强化学习引擎：规则、张量编码、神经网络、流式自对局采样、PPO 更新与外部评测全部采用**纯 C++17 + LibTorch** 实现，核心训练与推理循环零 Python 依赖。项目完整复现 **AlphaHoldem（AAAI-22）**（*High-Performance Artificial Intelligence for Heads-Up No-Limit Poker via End-to-End Reinforcement Learning*）：无手工特征的多维张量表征、8.6M 伪孪生网络、Trinal-Clip PPO 与 K-Best Self-Play，并支持全链路 GPU 加速（Apple MPS / CUDA）、断点续跑、定期锚点评估与实时训练曲线绘图。
+**PerfectTexasCPP** 是单挑无限注德州扑克（Heads-Up No-Limit Hold'em，200BB）的端到端自对局强化学习引擎：规则、张量编码、神经网络、流式自对局采样、PPO 更新与外部评测全部采用**纯 C++20 + LibTorch** 实现，核心训练与推理循环零 Python 依赖。项目完整复现 **AlphaHoldem（AAAI-22）**（*High-Performance Artificial Intelligence for Heads-Up No-Limit Poker via End-to-End Reinforcement Learning*）：无手工特征的多维张量表征、8.6M 伪孪生网络、Trinal-Clip PPO 与 K-Best Self-Play，并支持全链路 GPU 加速（Apple MPS / CUDA）、断点续跑、定期锚点评估与实时训练曲线绘图。
 
 ---
 
@@ -99,7 +99,7 @@
 
 ## 构建与测试
 
-依赖：C++17 编译器、CMake ≥ 3.16、LibTorch 2.5.1、libcurl。
+依赖：C++20 编译器、CMake ≥ 3.16、LibTorch 2.5.1、libcurl。
 
 ```bash
 # 下载 LibTorch（以 macOS arm64 为例；Linux/CUDA 请替换为对应官方包）

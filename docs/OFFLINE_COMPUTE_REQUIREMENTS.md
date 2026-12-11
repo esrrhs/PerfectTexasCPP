@@ -316,7 +316,7 @@ sample $! 6 -file /tmp/rb.sample
 
 ```bash
 T=/Users/mingming/libtorch; C=/Users/mingming/project/PerfectTexasCPP
-c++ -O3 -DNDEBUG -std=c++17 -arch arm64 -DUSE_C10D_GLOO -DUSE_DISTRIBUTED \
+c++ -O3 -DNDEBUG -std=c++20 -arch arm64 -DUSE_C10D_GLOO -DUSE_DISTRIBUTED \
   -DUSE_RPC -DUSE_TENSORPIPE -I $C/include -isystem $T/include \
   -isystem $T/include/torch/csrc/api/include SRC.cpp $C/build_rl/libperfecttexas_core.a \
   -o OUT -L$T/lib -Wl,-rpath,$T/lib -ltorch -ltorch_cpu -lc10 $T/lib/libkineto.a
