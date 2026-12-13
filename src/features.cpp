@@ -1,7 +1,9 @@
 #include "texas/features.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 
 #include "texas/strength.hpp"
@@ -60,9 +62,36 @@ int actOptionOf(MoveKind kind, int delta, int potBefore, bool allin, int needBef
     return best;
 }
 
-void putCardT(float* plane, Card c) {
+std::array<int, 4> buildCanonicalSuitMap(const HUState& s) {
+    std::array<uint64_t, 4> sig{};
+    auto mark = [&](Card c, int stage) {
+        if (c < 0 || c >= kNumCards) return;
+        const int suit = c % 4;
+        const int rank = c / 4;
+        sig[static_cast<size_t>(suit)] |=
+            uint64_t{1} << static_cast<unsigned>(rank + (3 - stage) * 13);
+    };
+
+    for (int i = 0; i < 2; ++i) mark(static_cast<Card>(s.hole[s.toAct][i]), 0);
+    for (int i = 0; i < s.boardN && i < 5; ++i) {
+        const int stage = (i < 3) ? 1 : ((i == 3) ? 2 : 3);
+        mark(static_cast<Card>(s.board[i]), stage);
+    }
+
+    std::array<int, 4> order = {0, 1, 2, 3};
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return sig[static_cast<size_t>(a)] > sig[static_cast<size_t>(b)];
+    });
+    std::array<int, 4> out{};
+    for (int canonical = 0; canonical < 4; ++canonical) {
+        out[static_cast<size_t>(order[static_cast<size_t>(canonical)])] = canonical;
+    }
+    return out;
+}
+
+void putCardT(float* plane, Card c, const std::array<int, 4>& suitMap) {
     if (c >= 0 && c < kNumCards) {
-        plane[(c % 4) * 13 + (c / 4)] = 1.0f;
+        plane[suitMap[static_cast<size_t>(c % 4)] * 13 + (c / 4)] = 1.0f;
     }
 }
 
@@ -75,25 +104,29 @@ void encodeAhTensors(const HUState& s, float* cardOut, float* actOut, float* leg
         std::memset(legalMaskOut, 0, sizeof(float) * kActOptions);
     }
     const int me = s.toAct;
+    const std::array<int, 4> suitMap = buildCanonicalSuitMap(s);
 
     auto planeOf = [&](int ch) { return cardOut + ch * 52; };
-    for (int i = 0; i < 2; ++i) putCardT(planeOf(0), static_cast<Card>(s.hole[me][i]));
+    for (int i = 0; i < 2; ++i)
+        putCardT(planeOf(0), static_cast<Card>(s.hole[me][i]), suitMap);
     // 翻/转/河通道随历史累积（翻牌三张永远在 ch1，转牌在 ch2，河牌在 ch3），
     // ch4 汇总全部公共牌。
     for (int i = 0; i < s.boardN && i < 5; ++i) {
         const Card c = static_cast<Card>(s.board[i]);
         if (i < 3) {
-            putCardT(planeOf(1), c);
+            putCardT(planeOf(1), c, suitMap);
         } else if (i == 3) {
-            putCardT(planeOf(2), c);
+            putCardT(planeOf(2), c, suitMap);
         } else {
-            putCardT(planeOf(3), c);
+            putCardT(planeOf(3), c, suitMap);
         }
-        putCardT(planeOf(4), c);
+        putCardT(planeOf(4), c, suitMap);
     }
     // ch5 = 底牌 + 公共牌
-    for (int i = 0; i < 2; ++i) putCardT(planeOf(5), static_cast<Card>(s.hole[me][i]));
-    for (int i = 0; i < s.boardN && i < 5; ++i) putCardT(planeOf(5), static_cast<Card>(s.board[i]));
+    for (int i = 0; i < 2; ++i)
+        putCardT(planeOf(5), static_cast<Card>(s.hole[me][i]), suitMap);
+    for (int i = 0; i < s.boardN && i < 5; ++i)
+        putCardT(planeOf(5), static_cast<Card>(s.board[i]), suitMap);
 
     // 动作张量：按街分组，每街只留最近 6 个动作。delta（本次投入增量）由
     // potAfter 差分恢复；prevPot 从翻前盲注后的 150 起累计，跨街自然衔接。
@@ -146,6 +179,7 @@ void encodeAhTensors(const HUState& s, float* cardOut, float* actOut, float* leg
             const int usedSlots = std::min(hi - from, kActChPerStreet);
             const int legalSlot = std::min(usedSlots, kActChPerStreet - 1);
             float* legalRow = actOut + (st * kActChPerStreet + legalSlot) * 36 + 3 * 9;
+            std::memset(legalRow, 0, sizeof(float) * kActOptions);
             for (int i = 0; i < nLm; ++i) {
                 const LegalMove& lm = lms[i];
                 // R70：合法掩码**直接用槽位号**。槽位号与动作张量列号是同一套

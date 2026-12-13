@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -102,7 +103,7 @@ void usage() {
         "PerfectTexasCPP —— 单挑无限注德州端到端自对局强化学习（AlphaHoldem 双 ConvNet + Trinal-Clip PPO）\n"
         "\n"
         "用法:\n"
-        "  perfecttexas train [--updates N] [--games N] [--lr F] [--hidden N]\n"
+        "  perfecttexas train [--updates N] [--games N] [--lr F] [--lr-final F] [--anneal-updates N] [--hidden N]\n"
         "                     [--conv-w1 N] [--conv-w2 N] [--conv-w3 N] [--gamma F] [--gae-lambda F]\n"
         "                     [--trinal-clip F] [--value-clip] [--clip F] [--entropy F]\n"
         "                     [--out DIR] [--resume DIR] [--threads N] [--workers N]\n"
@@ -201,6 +202,7 @@ void usage() {
         "                  （默认 8；>0 时关闭 PFSP 权重，--league-auto 跑全池循环赛\n"
         "                   更新 ELO，K=16 / scale=400）\n"
         "  --league-rr-hands N  循环赛每对成员的手数（默认 200，配对发牌）\n"
+        "  --league-elo-scale-bb F  Elo 胜分饱和点 ±F BB/手（默认 10）\n"
         "  --conv-w1/2/3 N  ahNet 的 Conv 通道数（论文 8.6M 网络用 96/192/384）\n"
         "  --gamma F        PPO 折扣因子（默认 0.999，论文口径）\n"
         "  --trinal-clip F  Trinal-Clip 的 delta1（论文 3；0 = 关）\n"
@@ -244,6 +246,8 @@ void usage() {
         "  --critic-extra-epochs N 策略更新后 critic 额外跑的 epoch 数（默认 0）\n"
         "  --critic-info-set critic 只用 actor 也看得到的信息（去掉对手底牌/完美胜率）\n"
         "  --entropy-final F 熵系数从 --entropy 线性退火到 F（默认等于 --entropy）\n"
+        "  --lr-final F      学习率从 --lr 线性退火到 F（默认等于 --lr）\n"
+        "  --anneal-updates N lr/熵线性退火的全局总轮数（默认 0=按本次 --updates 退火；分段 --resume 时设为总目标轮数避免每段重置）\n"
         "  --policy-temp F 训练采样温度（默认 1.0；部署温度一致时可用同值训练）\n"
         "  --shared-actor  SB/BB 共用一套 actor（位置由节点特征区分，critic 仍分座位）\n"
         "  --ensemble DIR  动作级集成：可重复，被测座位把主模型与这些检查点的动作\n"
@@ -403,21 +407,43 @@ void saveModels(const texas::nn::Actor* actors, const texas::nn::Critic* critics
 // 而 --historical-prob 1.0 要求「对手必须是历史快照」⇒ 会退化成纯自对局，
 // 训练分布和原进程不是一回事。这里把每个快照的 actor 存到 <dir>/pool/。
 // critic 不进池（rollout 只用 actor），24 个快照约 1.6 GB。
-void savePool(const texas::HistoricalPool& pool, const std::string& dir) {
+void savePool(const texas::HistoricalPool& pool, const std::string& dir, bool sharedActor) {
     const std::string pdir = dir + "/pool";
     std::error_code ec;
     std::filesystem::create_directories(pdir, ec);
     std::FILE* csv = std::fopen((pdir + "/pool.csv").c_str(), "w");
     if (csv == nullptr) return;
     std::fprintf(csv, "update,elo\n");
+    std::set<std::string> retained;
     for (const texas::Snapshot* s : pool.uniqueMembers()) {
-        for (int k = 0; k < 2; ++k) {
-            s->actor[k]->saveTo(pdir + "/snap_" + std::to_string(s->update) + "_" +
-                                std::to_string(k) + ".pt");
+        const int actors = sharedActor ? 1 : 2;
+        for (int k = 0; k < actors; ++k) {
+            const std::string filename =
+                "snap_" + std::to_string(s->update) + "_" + std::to_string(k) + ".pt";
+            retained.insert(filename);
+            const std::string path = pdir + "/" + filename;
+            if (!std::filesystem::exists(path)) s->actor[k]->saveTo(path);
         }
         std::fprintf(csv, "%d,%.4f\n", s->update, s->elo);
     }
     std::fclose(csv);
+
+    std::filesystem::directory_iterator it(pdir, ec);
+    const std::filesystem::directory_iterator end;
+    while (!ec && it != end) {
+        const std::filesystem::path path = it->path();
+        const std::string name = path.filename().string();
+        if (path.extension() == ".pt" && name.rfind("snap_", 0) == 0 &&
+            retained.count(name) == 0) {
+            std::error_code removeEc;
+            std::filesystem::remove(path, removeEc);
+            if (removeEc) {
+                std::printf("  !! cannot remove stale pool snapshot %s: %s\n", path.c_str(),
+                            removeEc.message().c_str());
+            }
+        }
+        it.increment(ec);
+    }
 }
 
 // 按 update 升序逐个 push，push 会自动重建 recent/archive 的几何分层。
@@ -845,8 +871,18 @@ int cmdTrain(int argc, char** argv) {
 
     texas::ppo::Config pcfg;
     pcfg.lr = static_cast<float>(argDouble(argc, argv, "--lr", 1e-3));
+    const float lr0 = pcfg.lr;
+    const float lrFinal = static_cast<float>(argDouble(argc, argv, "--lr-final", pcfg.lr));
+    const int annealUpdates = argInt(argc, argv, "--anneal-updates", 0);
+    if (annealUpdates < 0) {
+        std::printf("--anneal-updates 不能为负数\n");
+        return 1;
+    }
     pcfg.clip = static_cast<float>(argDouble(argc, argv, "--clip", 0.2));
-    pcfg.entCoef = static_cast<float>(argDouble(argc, argv, "--entropy", 0.01));
+    const bool entropyExplicit = argValue(argc, argv, "--entropy", nullptr) != nullptr;
+    const bool entropyFinalExplicit =
+        argValue(argc, argv, "--entropy-final", nullptr) != nullptr;
+    pcfg.entCoef = static_cast<float>(argDouble(argc, argv, "--entropy", 0.0));
     // 熵系数从 --entropy 线性退火到 --entropy-final（默认等于 --entropy）。
     // 训练末期把分布收紧，部署时 T=1 就接近"尖策略"，不必靠温度后处理。
     // R70：非 const，论文严格模式会把退火端点强制归零（见下方 paperStrict 块）。
@@ -908,6 +944,12 @@ int cmdTrain(int argc, char** argv) {
     const bool leagueAuto = hasFlag(argc, argv, "--league-auto");
     // R70：全池循环赛，每对成员的手数（论文口径默认 200）。
     const int leagueRrHands = argInt(argc, argv, "--league-rr-hands", 200);
+    const double leagueEloScaleBb =
+        argDouble(argc, argv, "--league-elo-scale-bb", 10.0);
+    if (!(leagueEloScaleBb > 0.0)) {
+        std::printf("--league-elo-scale-bb 必须大于 0\n");
+        return 1;
+    }
     const int leagueWindow = argInt(argc, argv, "--league-window", 8);
     const float championProb = static_cast<float>(argDouble(argc, argv, "--champion-prob", 0.10));
     const float leagueBeta = static_cast<float>(argDouble(argc, argv, "--league-beta", 4.0));
@@ -1184,9 +1226,11 @@ int cmdTrain(int argc, char** argv) {
         rcfg.kBest = kBest;
         pool.bestK = kBest;
         pool.rebuildBest(kBest);
-        std::printf("league auto: 全池 round-robin（ELO K=16 scale=400）| 每对 %d 手 | K-Best=%d"
+        std::printf("league auto: 全池 round-robin（ELO K=16 scale=400, score ±%.1f BB）"
+                    " | 每对 %d 手 | K-Best=%d"
                     " | 抽样=%s | 窗口 %d | champion-prob %.2f | PFSP beta=%.1f%s\n",
-                    leagueRrHands, kBest, rcfg.snapshotWeighted ? "PFSP" : "ELO 前 K 均匀",
+                    leagueEloScaleBb, leagueRrHands, kBest,
+                    rcfg.snapshotWeighted ? "PFSP" : "ELO 前 K 均匀",
                     leagueWindow, championProb, leagueBeta,
                     rcfg.snapshotWeighted ? "" : "（K-Best 模式下 PFSP 不启用）");
     }
@@ -1257,8 +1301,9 @@ int cmdTrain(int argc, char** argv) {
         rcfg.badFoldFixProb = 0.0f;
         pcfg.teacherCoef = pcfg.ruleCoef = 0.0f;
         pcfg.auxEquityCoef = pcfg.oppModelCoef = pcfg.anchorCoef = 0.0f;
-        // 退火端点也要归零，否则训练循环会把熵 / 教师系数重新写回去
-        if (!mixedOpponents) {
+        // 未显式指定时保持论文默认 0；显式 --entropy / --entropy-final 不应被
+        // paper-strict 静默改写。
+        if (!entropyExplicit && !entropyFinalExplicit) {
             pcfg.entCoef = 0.0f;
             entropy0 = entropyFinal = 0.0f;
         }
@@ -1273,10 +1318,10 @@ int cmdTrain(int argc, char** argv) {
                         " random=%.2f solid=%.2f"
                         " | entropy=%.3f | critic-extra=zeroed | one learner seat/hand\n",
                         mixedSelfProb, rcfg.historicalProb, rcfg.ruleProb,
-                        rcfg.randomProb, rcfg.solidProb, double(pcfg.entCoef));
+                        rcfg.randomProb, rcfg.solidProb, double(entropy0));
         } else {
             std::printf("paper-strict: ON (--ah-net) | reward=game-only gamma-return"
-                        " | loss=Ltcp+Ltcv | aux/teacher/rule/anchor/entropy=0"
+                        " | loss=Ltcp+Ltcv | aux/teacher/rule/anchor=0"
                         " | scripts=0 | historical=1.0 | critic-extra=zeroed"
                         " | one learner seat/hand\n");
         }
@@ -1312,11 +1357,15 @@ int cmdTrain(int argc, char** argv) {
                 games, workers);
     // R70：PPO 超参回显（论文口径：gamma 0.999 / lambda 0.95 / clip 0.2 /
     // Trinal-Clip delta1=3 / Adam 3e-4 / 熵 0 / value-clip）。P0 门禁按这些值核对。
-    std::printf("  PPO: lr=%g clip=%g gamma=%g lambda=%g trinalDelta1=%g valueClip=%d"
-                " entropy=%g minibatch=%d epochs=%d\n",
-                double(pcfg.lr), double(pcfg.clip), double(pcfg.gamma), double(pcfg.lambda),
-                double(pcfg.trinalDelta1), pcfg.valueClip ? 1 : 0, double(pcfg.entCoef),
-                pcfg.minibatch, pcfg.epochs);
+    std::printf("  PPO: lr=%g->%g clip=%g gamma=%g lambda=%g trinalDelta1=%g valueClip=%d"
+                " entropy=%g->%g minibatch=%d epochs=%d",
+                double(lr0), double(lrFinal), double(pcfg.clip), double(pcfg.gamma),
+                double(pcfg.lambda), double(pcfg.trinalDelta1), pcfg.valueClip ? 1 : 0,
+                double(entropy0), double(entropyFinal), pcfg.minibatch, pcfg.epochs);
+    if (annealUpdates > 0) {
+        std::printf(" annealUpdates=%d", annealUpdates);
+    }
+    std::printf("\n");
     if (rcfg.teacher) {
         std::printf("  teacher: coef=%.2f temp=%.3f prob=%.2f samples=%d styles=%d decay=%d\n",
                     pcfg.teacherCoef, pcfg.teacherTemp, rcfg.teacherProb, rcfg.teacherSamples,
@@ -1421,6 +1470,10 @@ int cmdTrain(int argc, char** argv) {
     }
     for (int u = updateOffset + 1; u <= updateOffset + updates; ++u) {
         const int lu = u - updateOffset;  // 本地 update（1..updates）
+        const float anneal =
+            (annealUpdates > 1)
+                ? std::min(1.0f, std::max(0.0f, float(u - 1) / float(annealUpdates - 1)))
+                : ((updates > 1) ? float(lu - 1) / float(updates - 1) : 1.0f);
         rcfg.seed = static_cast<uint64_t>(seed) * 1000003ULL + static_cast<uint64_t>(u);
         // 教师退火：前 teacherDecay 轮线性降到 0，之后纯自对局 PPO 接管。
         if (teacherDecay > 0) {
@@ -1430,12 +1483,15 @@ int cmdTrain(int argc, char** argv) {
             }
         }
         if (entropyFinal != entropy0) {
-            const float f = (updates > 1) ? float(lu - 1) / float(updates - 1) : 1.0f;
             for (int s = 0; s < 2; ++s) {
                 if (learners[s]) {
-                    learners[s]->config.entCoef = entropy0 + (entropyFinal - entropy0) * f;
+                    learners[s]->config.entCoef =
+                        entropy0 + (entropyFinal - entropy0) * anneal;
                 }
             }
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (learners[s]) learners[s]->setLr(lr0 + (lrFinal - lr0) * anneal);
         }
         const auto tIter0 = std::chrono::steady_clock::now();
         auto& tr = rolloutTransitions;
@@ -1891,12 +1947,14 @@ int cmdTrain(int argc, char** argv) {
                         texas::nn::Actor A[2], B[2];
                         pairActors(a, b, A, B);
                         const uint64_t seed =
-                            97531ULL + static_cast<uint64_t>(a) * 100003ULL +
+                            97531ULL + static_cast<uint64_t>(u) * 1000003ULL +
+                            static_cast<uint64_t>(a) * 100003ULL +
                             static_cast<uint64_t>(b);
                         const texas::EvalResult rr =
                             texas::evalMatch(A, B, leagueRrHands, seed);
-                        // 筹码净收益 -> [0,1] 胜分：每手按 ±1 BB 的对局折算。
-                        double score = 0.5 + rr.chipsPerHand / (2.0 * double(texas::kBigBlind));
+                        double score = 0.5 + rr.chipsPerHand /
+                                                 (2.0 * double(texas::kBigBlind) *
+                                                  leagueEloScaleBb);
                         score = std::min(1.0, std::max(0.0, score));
                         const double ra = rating[static_cast<size_t>(a)];
                         const double rb = rating[static_cast<size_t>(b)];
@@ -1908,6 +1966,11 @@ int cmdTrain(int argc, char** argv) {
                         rating[static_cast<size_t>(b)] = rb + kEloK * ((1.0 - score) - eb);
                     }
                 }
+                double meanElo = 0.0;
+                for (double value : rating) meanElo += value;
+                meanElo /= double(rating.size());
+                const double eloShift = meanElo - 1500.0;
+                for (double& value : rating) value -= eloShift;
                 mainElo = rating[0];
                 for (size_t i = 0; i < members.size(); ++i) {
                     members[i]->elo = rating[i + 1];
@@ -1943,7 +2006,7 @@ int cmdTrain(int argc, char** argv) {
             pool.push(snap, recentCap, archiveCap);
             // 12-06：池持久化——续跑后要能恢复历史对手，否则 --historical-prob 1.0
             // 在空池上会退化成纯自对局，训练分布与原进程不同。
-            if (saveEvery > 0) savePool(pool, outDir);
+            if (saveEvery > 0) savePool(pool, outDir, sharedActor);
 
         }
         if (saveEvery > 0 && (u % saveEvery == 0)) {

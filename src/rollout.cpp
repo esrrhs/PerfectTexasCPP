@@ -546,15 +546,42 @@ void HistoricalPool::rebuildBest(int K) {
     // ELO 降序；同分按索引升序（稳定，便于复现）。
     std::stable_sort(idx.begin(), idx.end(),
                      [&](int a, int b) { return elo[static_cast<size_t>(a)] > elo[static_cast<size_t>(b)]; });
-    // 一个快照只占一个名额（recent 与 archive 存的是同一批 shared_ptr，
-    // 不去重的话同一个快照会占掉前 K 的两个位置，等于被加权抽样）。
-    std::set<const Snapshot*> seen;
+
+    std::vector<int> ranked;
+    std::set<const Snapshot*> rankedSeen;
     for (int i : idx) {
         const Snapshot* p = memberAt(i);
-        if (p != nullptr && !seen.insert(p).second) continue;
-        bestIdx.push_back(i);
-        if (static_cast<int>(bestIdx.size()) >= K) break;
+        if (p != nullptr && rankedSeen.insert(p).second) ranked.push_back(i);
     }
+
+    const int limit = std::min(K, static_cast<int>(ranked.size()));
+    std::set<const Snapshot*> selected;
+    if (K >= 4) {
+        std::set<const Snapshot*> inRecent;
+        for (const auto& snap : recent) if (snap) inRecent.insert(snap.get());
+        const int quota = std::max(1, K / 4);
+        int reserved = 0;
+        for (int i : ranked) {
+            const Snapshot* p = memberAt(i);
+            if (p == nullptr || inRecent.count(p) != 0) continue;
+            bestIdx.push_back(i);
+            selected.insert(p);
+            if (++reserved >= quota || static_cast<int>(bestIdx.size()) >= limit) break;
+        }
+    }
+
+    // 先保留 archive-only 配额，再按 Elo 补齐剩余名额；一个快照只占一席。
+    for (int i : ranked) {
+        const Snapshot* p = memberAt(i);
+        if (p != nullptr && !selected.insert(p).second) continue;
+        bestIdx.push_back(i);
+        if (static_cast<int>(bestIdx.size()) >= limit) break;
+    }
+    std::stable_sort(bestIdx.begin(), bestIdx.end(), [&](int a, int b) {
+        const double ea = elo[static_cast<size_t>(a)];
+        const double eb = elo[static_cast<size_t>(b)];
+        return (ea == eb) ? a < b : ea > eb;
+    });
 }
 
 void HistoricalPool::push(const std::shared_ptr<Snapshot>& snap, int recentCap, int archiveCap) {

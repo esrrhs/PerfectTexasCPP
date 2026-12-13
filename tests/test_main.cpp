@@ -484,20 +484,22 @@ void testAhNet() {
     texas::HUState s = rigged("Ah", "Ks", "Qd", "Jc");
     texas::Obs obs;
     texas::encodeObservation(s, obs, 0.5f);
-    // card = rank*4 + suit → 格 = suit*13 + rank
-    auto cardCell = [](texas::Card c) { return int(c % 4) * 13 + int(c / 4); };
-    CHECK(obs.cardT[0 * 52 + cardCell(texas::parseCard("Ah"))] == 1.0f);
-    CHECK(obs.cardT[0 * 52 + cardCell(texas::parseCard("As"))] == 0.0f);  // 未持有的牌
-    CHECK(obs.cardT[5 * 52 + cardCell(texas::parseCard("Qd"))] == 0.0f);  // 对手底牌不进张量
-    CHECK(obs.cardT[1 * 52 + cardCell(texas::parseCard("2c"))] == 0.0f);  // 翻牌还没发
+    // 花色按当前信息集规范排序；此局 Ah/ Ks 分别落 canonical suit 0/1。
+    auto cardCell = [](int canonicalSuit, texas::Card c) {
+        return canonicalSuit * 13 + int(c / 4);
+    };
+    CHECK(obs.cardT[0 * 52 + cardCell(0, texas::parseCard("Ah"))] == 1.0f);
+    CHECK(obs.cardT[0 * 52 + cardCell(1, texas::parseCard("As"))] == 0.0f);  // 未持有的牌
+    CHECK(obs.cardT[5 * 52 + cardCell(3, texas::parseCard("Qd"))] == 0.0f);  // 对手底牌不进张量
+    CHECK(obs.cardT[1 * 52 + cardCell(2, texas::parseCard("2c"))] == 0.0f);  // 翻牌还没发
 
     // 翻牌发三张：ch1 应有三张，ch2/ch3 仍空
     texas::HUState f = rigged("Ah", "Ks", "Qd", "Jc", "2c", "7s", "Jh", nullptr, nullptr, 3);
     texas::encodeObservation(f, obs, 0.5f);
-    CHECK(obs.cardT[1 * 52 + cardCell(texas::parseCard("2c"))] == 1.0f);
-    CHECK(obs.cardT[1 * 52 + cardCell(texas::parseCard("7s"))] == 1.0f);
-    CHECK(obs.cardT[2 * 52 + cardCell(texas::parseCard("2c"))] == 0.0f);
-    CHECK(obs.cardT[4 * 52 + cardCell(texas::parseCard("Jh"))] == 1.0f);
+    CHECK(obs.cardT[1 * 52 + cardCell(2, texas::parseCard("2c"))] == 1.0f);
+    CHECK(obs.cardT[1 * 52 + cardCell(1, texas::parseCard("7s"))] == 1.0f);
+    CHECK(obs.cardT[2 * 52 + cardCell(2, texas::parseCard("2c"))] == 0.0f);
+    CHECK(obs.cardT[4 * 52 + cardCell(0, texas::parseCard("Jh"))] == 1.0f);
 
     // ---- 2) 动作张量：翻前加注到 300（delta=250, needBefore=50, potBefore=150）
     //    ratio = (250-50)/(150+50) = 1.0 → 第 5 列（3+2，f=1.0 档）。
@@ -589,6 +591,92 @@ void testAhNet() {
     CHECK(mv.kind == texas::MK_FOLD || mv.kind == texas::MK_CHECK ||
           mv.kind == texas::MK_CALL || mv.kind == texas::MK_RAISE ||
           mv.kind == texas::MK_ALLIN);
+}
+
+void testOptimizations() {
+    section("R71 表征与联赛优化");
+    using texas::HistoricalPool;
+    using texas::Snapshot;
+
+    auto remapCard = [](texas::Card card, const std::array<int, 4>& perm) {
+        return static_cast<texas::Card>((int(card) / 4) * 4 +
+                                        perm[static_cast<size_t>(card % 4)]);
+    };
+    auto remapState = [&](texas::HUState st, const std::array<int, 4>& perm) {
+        for (int seat = 0; seat < 2; ++seat) {
+            for (int i = 0; i < 2; ++i)
+                st.hole[seat][i] = remapCard(static_cast<texas::Card>(st.hole[seat][i]), perm);
+        }
+        for (int i = 0; i < st.boardN; ++i)
+            st.board[i] = remapCard(static_cast<texas::Card>(st.board[i]), perm);
+        return st;
+    };
+    auto cardsEqualUnderPermutations = [&](const texas::HUState& base) {
+        std::array<float, texas::kCardTensor> expected{};
+        std::array<float, texas::kActTensor> ignored{};
+        texas::encodeAhTensors(base, expected.data(), ignored.data());
+        std::array<int, 4> perm = {0, 1, 2, 3};
+        do {
+            const texas::HUState permuted = remapState(base, perm);
+            std::array<float, texas::kCardTensor> actual{};
+            texas::encodeAhTensors(permuted, actual.data(), ignored.data());
+            if (!std::equal(expected.begin(), expected.end(), actual.begin())) return false;
+        } while (std::next_permutation(perm.begin(), perm.end()));
+        return true;
+    };
+
+    const texas::HUState full =
+        rigged("Ah", "Kd", "Qs", "Jc", "2c", "3h", "4d", "5s", "6h", 5);
+    CHECK(cardsEqualUnderPermutations(full));
+    CHECK(cardsEqualUnderPermutations(rigged("Ah", "Ad", "Qh", "Jd")));
+
+    std::array<float, texas::kCardTensor> suited{};
+    std::array<float, texas::kCardTensor> offsuit{};
+    std::array<float, texas::kActTensor> action{};
+    texas::encodeAhTensors(rigged("Ah", "Kh", "Qd", "Jc"), suited.data(), action.data());
+    texas::encodeAhTensors(rigged("Ah", "Ks", "Qd", "Jc"), offsuit.data(), action.data());
+    CHECK(!std::equal(suited.begin(), suited.end(), offsuit.begin()));
+
+    texas::HUState history = rigged("Ah", "Ks", "Qd", "Jc");
+    history.histLen = 6;
+    for (int i = 0; i < history.histLen; ++i) {
+        history.hist[i].street = texas::ST_PREFLOP;
+        history.hist[i].seat = static_cast<uint8_t>(i % 2);
+        history.hist[i].kind = texas::MK_CHECK;
+        history.hist[i].potAfter = 150;
+        history.hist[i].legalMask = static_cast<uint16_t>(1u << texas::kSlotCheck);
+    }
+    float currentActions[texas::kActTensor];
+    float cards[texas::kCardTensor];
+    texas::encodeAhTensors(history, cards, currentActions);
+    const int lastLegalRow = 5 * 36 + 3 * 9;
+    CHECK(currentActions[lastLegalRow + texas::kSlotCheck] == 0.0f);
+    CHECK(currentActions[lastLegalRow + texas::kSlotFold] == 1.0f);
+    CHECK(currentActions[lastLegalRow + texas::kSlotCall] == 1.0f);
+
+    HistoricalPool diversity;
+    for (int i = 0; i < 8; ++i) {
+        auto recent = std::make_shared<Snapshot>();
+        recent->update = 100 + i;
+        recent->elo = 2000.0;
+        diversity.recent.push_back(recent);
+    }
+    for (const auto& recent : diversity.recent) diversity.archive.push_back(recent);
+    for (int i = 0; i < 4; ++i) {
+        auto old = std::make_shared<Snapshot>();
+        old->update = i + 1;
+        old->elo = 1000.0;
+        diversity.archive.push_back(old);
+    }
+    diversity.rebuildBest(8);
+    std::set<const Snapshot*> recentMembers;
+    for (const auto& recent : diversity.recent) recentMembers.insert(recent.get());
+    int archiveOnly = 0;
+    for (int index : diversity.bestIdx) {
+        if (recentMembers.count(diversity.memberAt(index)) == 0) ++archiveOnly;
+    }
+    CHECK(int(diversity.bestIdx.size()) == 8);
+    CHECK(archiveOnly >= 2);
 }
 
 // R70 论文严格模式：网络结构 / 输入表征 / 样本归属的代码级门禁。
@@ -3231,6 +3319,7 @@ int main() {
     testLearnerSeatBias();
     testDuplicateDeals();
     testAhNet();
+    testOptimizations();
     testPaperStrict();
     testTrinalClipFormula();
     testPolicySearch();
