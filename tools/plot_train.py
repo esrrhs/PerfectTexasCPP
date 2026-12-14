@@ -20,6 +20,7 @@
 """
 import argparse
 import csv
+import math
 import os
 import re
 import time
@@ -80,15 +81,58 @@ def read_log(path):
     return rows
 
 
+def read_ext_metric(path):
+    """读外部评测汇总 CSV（ext_metric_log.csv），容忍半行/坏行。"""
+    rows = []
+    if not path or not os.path.exists(path):
+        return rows
+    with open(path, newline="", errors="ignore") as f:
+        for r in csv.DictReader(f):
+            try:
+                upd = float(r["update"])
+                ev_bb = float(r["ev_bb"])
+                se_bb = float(r["se_bb"])
+                hands = int(float(r.get("hands", 0)))
+                if not (math.isfinite(upd) and math.isfinite(ev_bb) and math.isfinite(se_bb)):
+                    continue
+                rows.append({
+                    "update": upd,
+                    "hands": hands,
+                    "ev_bb": ev_bb,
+                    "se_bb": se_bb,
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+    rows.sort(key=lambda x: x["update"])
+    return rows
+
+
 def _series(rows, key):
     return [r["update"] for r in rows if key in r], [r[key] for r in rows if key in r]
 
 
-def render(csv_path, log_path, out_path):
+def _moving_avg(xs, ys, window=5):
+    if len(ys) < 2:
+        return [], []
+    w = max(2, min(window, len(ys)))
+    mxs, mys = [], []
+    for i in range(len(ys)):
+        s = max(0, i - w + 1)
+        mxs.append(xs[i])
+        mys.append(sum(ys[s : i + 1]) / (i - s + 1))
+    return mxs, mys
+
+
+def render(csv_path, log_path, out_path, ext_csv_path=""):
     met = read_metric(csv_path)
     log = read_log(log_path)
+    if not ext_csv_path and csv_path:
+        cand = os.path.join(os.path.dirname(os.path.abspath(csv_path)), "ext_metric_log.csv")
+        if os.path.exists(cand):
+            ext_csv_path = cand
+    ext = read_ext_metric(ext_csv_path)
 
-    fig, axes = plt.subplots(2, 2, figsize=(12.5, 7.5))
+    fig, axes = plt.subplots(2, 3, figsize=(16.5, 8.0))
     fig.suptitle("PerfectTexasCPP — training monitor", fontsize=13)
 
     # 1) 内部锚点（筹码/手）
@@ -115,8 +159,47 @@ def render(csv_path, log_path, out_path):
     ax.grid(alpha=0.25)
     ax.legend(fontsize=8, loc="best")
 
-    # 2) PPO 损失
+    # 2) vs solid 单独放大 + 5 点滑动平均
     ax = axes[0][1]
+    sx, sy = _series(met, "solid")
+    if sx:
+        ax.plot(sx, sy, marker="o", ms=3, lw=1.0, alpha=0.55, color="tab:orange", label="solid (raw)")
+        mxs, mys = _moving_avg(sx, sy, window=5)
+        if mxs:
+            ax.plot(mxs, mys, lw=2.0, color="tab:red", label="5-eval moving avg")
+        ax.axhline(0.0, color="0.5", lw=1.0, ls="--")
+        ax.legend(fontsize=8, loc="best")
+    else:
+        ax.text(0.5, 0.5, "no solid data yet", ha="center", va="center",
+                transform=ax.transAxes, fontsize=10, color="0.4")
+    ax.set_title("vs solid (chips/hand, 100 = 1 BB)")
+    ax.set_xlabel("update")
+    ax.set_ylabel("chips / hand")
+    ax.grid(alpha=0.25)
+
+    # 3) 外部强模型：vs Slumbot（BB/hand ± SE）
+    ax = axes[0][2]
+    if ext:
+        ex = [r["update"] for r in ext]
+        ey = [r["ev_bb"] for r in ext]
+        ese = [r["se_bb"] for r in ext]
+        ax.errorbar(
+            ex, ey, yerr=ese, fmt="-o", ms=4, lw=1.6, capsize=3,
+            color="tab:blue", ecolor="tab:blue", alpha=0.9,
+            label=f"Slumbot (adjusted EV ± 1 SE, last={ext[-1]['hands']}h)",
+        )
+        ax.axhline(0.0, color="0.5", lw=1.0, ls="--")
+        ax.legend(fontsize=8, loc="best")
+    else:
+        ax.text(0.5, 0.5, "No external Slumbot data yet\n(ext_metric_log.csv)",
+                ha="center", va="center", transform=ax.transAxes, fontsize=10, color="0.4")
+    ax.set_title("External: vs Slumbot (BB/hand ± SE)")
+    ax.set_xlabel("update")
+    ax.set_ylabel("BB / hand")
+    ax.grid(alpha=0.25)
+
+    # 4) PPO 损失
+    ax = axes[1][0]
     for key, label, color in [
         ("pgLoss", "policy loss", "tab:red"),
         ("vLoss", "value loss", "tab:purple"),
@@ -133,8 +216,8 @@ def render(csv_path, log_path, out_path):
     ax.grid(alpha=0.25)
     ax.legend(fontsize=8, loc="best")
 
-    # 3) 熵 / KL（KL 常很小，用右轴）
-    ax = axes[1][0]
+    # 5) 熵 / KL（KL 常很小，用右轴）
+    ax = axes[1][1]
     xs, ys = _series(log, "entropy")
     if xs:
         ax.plot(xs, ys, lw=1.4, color="tab:cyan", label="entropy")
@@ -150,8 +233,8 @@ def render(csv_path, log_path, out_path):
     ax.set_xlabel("update")
     ax.grid(alpha=0.25)
 
-    # 4) 吞吐（优先画 hands/s，旧日志回落 upd/s）
-    ax = axes[1][1]
+    # 6) 吞吐（优先画 hands/s，旧日志回落 upd/s）
+    ax = axes[1][2]
     xh, yh = _series(log, "hands_s")
     if xh:
         ax.plot(xh, yh, marker="o", ms=3, lw=1.4, color="tab:blue")
@@ -182,13 +265,14 @@ def render(csv_path, log_path, out_path):
     fig.tight_layout(rect=(0, 0, 1, 0.96))
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
-    print(f"wrote {out_path}  (metric rows={len(met)}, log rows={len(log)})")
+    print(f"wrote {out_path}  (metric rows={len(met)}, log rows={len(log)}, ext rows={len(ext)})")
 
 
 def main():
     ap = argparse.ArgumentParser(description="PerfectTexasCPP training curve plotter")
     ap.add_argument("csv", help="<out>/metric_log.csv")
     ap.add_argument("--log", default="", help="training stdout log (parsed for loss/entropy/kl)")
+    ap.add_argument("--ext-csv", default="", help="external eval summary csv (default: <csv_dir>/ext_metric_log.csv)")
     ap.add_argument("-o", "--out", default="curve.png", help="output png path")
     ap.add_argument("--watch", type=float, default=0,
                     help="redraw every N seconds (0 = once)")
@@ -197,12 +281,12 @@ def main():
     if args.watch and args.watch > 0:
         while True:
             try:
-                render(args.csv, args.log, args.out)
+                render(args.csv, args.log, args.out, args.ext_csv)
             except Exception as exc:  # 训练中文件可能正被写
                 print("render skipped:", exc)
             time.sleep(args.watch)
     else:
-        render(args.csv, args.log, args.out)
+        render(args.csv, args.log, args.out, args.ext_csv)
 
 
 if __name__ == "__main__":
