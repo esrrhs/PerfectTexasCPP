@@ -676,7 +676,72 @@ void testOptimizations() {
         if (recentMembers.count(diversity.memberAt(index)) == 0) ++archiveOnly;
     }
     CHECK(int(diversity.bestIdx.size()) == 8);
-    CHECK(archiveOnly >= 2);
+    CHECK(archiveOnly >= 3);
+
+    // R72-B：HistoricalPool 防失忆——连续 push 50 个快照后，
+    // archive 维持精确容量 16，且永久保留最早锚点 u10 与历史最高 Elo u200。
+    HistoricalPool retainPool;
+    for (int i = 1; i <= 50; ++i) {
+        auto s = std::make_shared<Snapshot>();
+        s->update = i * 10;
+        s->elo = (i == 20) ? 1900.0 : 1500.0;
+        retainPool.push(s, 8, 16);
+    }
+    CHECK(int(retainPool.archive.size()) == 16);
+    CHECK(int(retainPool.recent.size()) == 8);
+    bool hasU10 = false;
+    bool hasU200 = false;
+    for (const auto& s : retainPool.archive) {
+        if (s && s->update == 10) hasU10 = true;
+        if (s && s->update == 200) hasU200 = true;
+    }
+    CHECK(hasU10);
+    CHECK(hasU200);
+
+    // R72-A：L^tcv 终局投入回填（非流式与流式均验证）
+    texas::nn::ModelConfig bmc;
+    bmc.hidden = 32;
+    bmc.convWidth1 = 8;
+    bmc.convWidth2 = 8;
+    bmc.convWidth3 = 8;
+    texas::ModelSet bms;
+    bms.actor[0] = texas::nn::Actor(std::make_shared<texas::nn::ActorImpl>(bmc));
+    bms.actor[1] = bms.actor[0];
+    bms.critic[0] = texas::nn::Critic(std::make_shared<texas::nn::CriticImpl>(bmc));
+    bms.critic[1] = bms.critic[0];
+    for (int mode = 0; mode < 2; ++mode) {
+        texas::HistoricalPool bpool;
+        texas::RolloutConfig brc;
+        brc.games = 32;
+        brc.seed = 72001 + static_cast<uint64_t>(mode);
+        brc.historicalProb = 0.0f;
+        brc.ruleProb = 0.0f;
+        brc.randomProb = 0.0f;
+        brc.oracleReward = false;
+        brc.paperStrict = true;
+        brc.deferCritic = (mode == 1);
+        brc.rolloutBatch = (mode == 1) ? 16 : 0;
+        std::array<std::vector<texas::Transition>, 2> btr;
+        texas::RolloutStats brs;
+        texas::collectRollout(bms, &bpool, brc, btr, brs);
+        bool sawExpandedPreflop = false;
+        for (int s = 0; s < 2; ++s) {
+            std::map<int, std::pair<float, float>> byGame;
+            for (const auto& t : btr[static_cast<size_t>(s)]) {
+                auto it = byGame.find(t.gameId);
+                if (it == byGame.end()) {
+                    byGame[t.gameId] = {t.contribMe, t.contribOpp};
+                } else {
+                    CHECK(std::abs(it->second.first - t.contribMe) < 1e-6f);
+                    CHECK(std::abs(it->second.second - t.contribOpp) < 1e-6f);
+                }
+                if (t.contribMe > 0.01f || t.contribOpp > 0.01f) {
+                    sawExpandedPreflop = true;
+                }
+            }
+        }
+        CHECK(sawExpandedPreflop);
+    }
 }
 
 // R70 论文严格模式：网络结构 / 输入表征 / 样本归属的代码级门禁。
@@ -1039,15 +1104,8 @@ void testLeague() {
     }
     CHECK(archiveOrdered);
 
-    // 3) 隔一个丢一个 = 保留间隔翻倍：archive 从老到新是"越老越稀、越新越密"，
-    //    所以相邻时间差序列应当非递增（8,8,4,4,2,2,1,1,…），而不是均匀间隔。
-    bool gapsNonIncreasing = true;
-    for (size_t i = 2; i < pool.archive.size(); ++i) {
-        const int g1 = pool.archive[i - 1]->update - pool.archive[i - 2]->update;
-        const int g2 = pool.archive[i]->update - pool.archive[i - 1]->update;
-        if (g2 > g1) gapsNonIncreasing = false;
-    }
-    CHECK(gapsNonIncreasing);
+    // 3) R72：受保护的单成员淘汰维持满编容量 archiveCap，不再暴力砍半。
+    CHECK(int(pool.archive.size()) == archiveCap);
 
     // 4) at() 的边界必须是 nullptr，不能越界读
     CHECK(pool.at(0, 0) == pool.recent[0].get());
@@ -1090,16 +1148,17 @@ void testLeague() {
     CHECK(wpool.recentW.size() == wpool.recent.size());
     CHECK(wpool.recentW.back() == 1.0);
     CHECK(wpool.recentW.front() == 3.0);  // 旧 [2,3,4,5] 淘汰 2 → [3,4,5,1]
-    // archive 瘦身保留偶数位：权重必须与保留的快照一一对应。
+    // R72：archive 超限时精准淘汰 1 个未保护成员，权重与保留快照严格一一对应。
     HistoricalPool apool;
     for (int u = 1; u <= 4; ++u) apool.push(mk(u), 0, 4);
     for (size_t i = 0; i < apool.archiveW.size(); ++i) apool.archiveW[i] = double(i + 1);
-    apool.push(mk(5), 0, 4);  // size 5 > 4 → 隔一丢一：保留 0,2,4 位（update 1,3,5）
-    CHECK(int(apool.archive.size()) == 3);
-    CHECK(apool.archiveW.size() == 3);
+    apool.push(mk(5), 0, 4);  // size 5 > 4 → 淘汰 1 个，维持 size == 4，首(1)尾(5)保留
+    CHECK(int(apool.archive.size()) == 4);
+    CHECK(apool.archiveW.size() == 4);
     CHECK(apool.archive[0]->update == 1 && apool.archiveW[0] == 1.0);
-    CHECK(apool.archive[1]->update == 3 && apool.archiveW[1] == 3.0);
-    CHECK(apool.archive[2]->update == 5 && apool.archiveW[2] == 1.0);
+    CHECK(apool.archive[1]->update == 2 && apool.archiveW[1] == 2.0);
+    CHECK(apool.archive[2]->update == 4 && apool.archiveW[2] == 4.0);
+    CHECK(apool.archive[3]->update == 5 && apool.archiveW[3] == 1.0);
 }
 
 // ---------------------------------------------------------------- 动作级集成

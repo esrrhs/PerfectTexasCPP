@@ -102,6 +102,10 @@ EvalResult runBenchmark(const EvalTeam& team, int games, uint64_t seed, int equi
         cfg.handScoresByGame = &passScores[static_cast<size_t>(pass)];
         cfg.fixedDeals = &deals;
         applyTeam(cfg, team);
+        if (cfg.rangeEqSamples == 0 && policySearchSamples == 0 && team.rangeSearchSamples == 0 &&
+            cfg.riverCfrIters == 0 && cfg.turnCfrIters == 0) {
+            cfg.paperStrict = true;
+        }
         if (policySearchSamples > 0 || team.rangeSearchSamples > 0) {
             cfg.policySearchSamples = policySearchSamples;
             cfg.policySearchActors[0] = team.actor[0];
@@ -162,6 +166,10 @@ EvalResult runMatch(const EvalTeam& a, const nn::Actor b[2], int games, uint64_t
         cfg.handScoresByGame = &passScores[static_cast<size_t>(pass)];
         cfg.fixedDeals = &deals;
         applyTeam(cfg, a);
+        if (cfg.rangeEqSamples == 0 && policySearchSamples == 0 && a.rangeSearchSamples == 0 &&
+            cfg.riverCfrIters == 0 && cfg.turnCfrIters == 0) {
+            cfg.paperStrict = true;
+        }
         cfg.forceActorTemp = bTemp;
         cfg.forceActorGreedy = bGreedy;
         cfg.forceActorPreflopRaiseMult = bPreflopRaiseMult;
@@ -317,6 +325,10 @@ EvalResult evalShowdownVs(const EvalTeam& team, const std::string& opp, int game
         cfg.handOppScoreByGame = &oppScore;
         cfg.fixedDeals = &deals;
         applyTeam(cfg, team);
+        if (cfg.rangeEqSamples == 0 && cfg.policySearchSamples == 0 && team.rangeSearchSamples == 0 &&
+            cfg.riverCfrIters == 0 && cfg.turnCfrIters == 0) {
+            cfg.paperStrict = true;
+        }
 
         ModelSet models;
         models.actor[0] = *team.actor[0];

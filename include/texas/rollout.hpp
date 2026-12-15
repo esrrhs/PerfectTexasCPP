@@ -30,8 +30,8 @@ struct Transition {
     std::array<float, kCardTensor> cardT{};
     std::array<float, kActTensor> actT{};
     uint16_t legalMask = 0;   // R70：9 位合法动作掩码（ahNet 快速路径免构 actions 向量）
-    float contribMe = 0.0f;   // 行动者整手已投入 / kStartingStack
-    float contribOpp = 0.0f;  // 对手整手已投入 / kStartingStack
+    float contribMe = 0.0f;   // 行动者整手终局已投入 / kStartingStack
+    float contribOpp = 0.0f;  // 对手整手终局已投入 / kStartingStack
     std::vector<ActionOption> actions;  // 本节点的全部合法动作
     int action = -1;                    // 采样到的 slot
     int gameId = -1;

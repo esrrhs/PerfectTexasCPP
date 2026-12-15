@@ -164,6 +164,27 @@ def run_eval(args, upd):
             flush=True,
         )
 
+        # 顺手跑一次快速只读 policy-stats（零外部调用），监控风格是否出现被动坍缩。
+        scmd = [
+            args.bin,
+            "policy-stats",
+            "--ah-net",
+            "--hidden", str(args.hidden),
+            "--conv-w1", str(args.conv_w1),
+            "--conv-w2", str(args.conv_w2),
+            "--conv-w3", str(args.conv_w3),
+            "--resume", snap_dir,
+            "--hands", "300",
+            "--temp", "1.0",
+        ]
+        if args.shared_actor:
+            scmd.append("--shared-actor")
+        sp = subprocess.run(scmd, env=env, capture_output=True, text=True)
+        if sp.returncode == 0:
+            for line in sp.stdout.splitlines():
+                if any(k in line for k in ("SB 翻前开牌", "BB 翻牌先动", "9 槽动作分布")):
+                    print(f"[{time.strftime('%F %T')}] style u{upd}: {line.strip()}", flush=True)
+
         if args.plot_script and os.path.exists(args.plot_script):
             metric_csv = os.path.join(args.model_dir, "metric_log.csv")
             curve_png = os.path.join(args.model_dir, "curve.png")

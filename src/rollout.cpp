@@ -248,6 +248,7 @@ struct GameCtx {
     int snapIdx[2] = {-1, -1};
     uint8_t extraIdx = 0;          // 本局抽中的额外固定对手编号
     int lastIdx[2] = {-1, -1};
+    std::vector<int> stepIdx[2];
     // R70 论文严格模式：本局唯一的主智能体座位，只有它的决策进经验池。
     int learnerSeat = -1;         // -1 = 两座位都收集（旧行为）
     float phi[2] = {0.0f, 0.0f};  // 上次开天眼势能
@@ -559,7 +560,7 @@ void HistoricalPool::rebuildBest(int K) {
     if (K >= 4) {
         std::set<const Snapshot*> inRecent;
         for (const auto& snap : recent) if (snap) inRecent.insert(snap.get());
-        const int quota = std::max(1, K / 4);
+        const int quota = std::max(1, (K * 3) / 8);
         int reserved = 0;
         for (int i : ranked) {
             const Snapshot* p = memberAt(i);
@@ -598,18 +599,62 @@ void HistoricalPool::push(const std::shared_ptr<Snapshot>& snap, int recentCap, 
     archive.push_back(snap);
     archiveW.push_back(1.0);
     if (archiveCap < 1) archiveCap = 1;
-    // 满了隔一个丢一个：保留的间隔翻倍，越老越稀疏但永不整体消失。
+    // R72：受保护的单成员精准淘汰，替代旧版「隔一个删一半」的暴力抽稀。
+    // 永久保护：最早锚点 archive[0]、最新成员 archive.back()、recent 成员、
+    // 以及按 ELO 降序前 archiveCap/2 的历史巅峰强版本；在其余候选中优先淘汰
+    // 相邻 update 跨度最密（时间冗余度最高）且 ELO 更低的那 1 个。
     while (static_cast<int>(archive.size()) > archiveCap) {
-        std::vector<std::shared_ptr<Snapshot>> thinned;
-        std::vector<double> thinnedW;
-        thinned.reserve(archive.size() / 2 + 1);
-        thinnedW.reserve(archive.size() / 2 + 1);
-        for (size_t i = 0; i < archive.size(); i += 2) {
-            thinned.push_back(archive[i]);
-            if (i < archiveW.size()) thinnedW.push_back(archiveW[i]);
+        const size_t n = archive.size();
+        std::set<const Snapshot*> protectedSet;
+        if (archive.front()) protectedSet.insert(archive.front().get());
+        if (archive.back()) protectedSet.insert(archive.back().get());
+        for (const auto& r : recent) {
+            if (r) protectedSet.insert(r.get());
         }
-        archive.swap(thinned);
-        archiveW.swap(thinnedW);
+        std::vector<size_t> byElo(n);
+        for (size_t i = 0; i < n; ++i) byElo[i] = i;
+        std::stable_sort(byElo.begin(), byElo.end(), [&](size_t a, size_t b) {
+            const double ea = archive[a] ? archive[a]->elo : -1e9;
+            const double eb = archive[b] ? archive[b]->elo : -1e9;
+            return ea > eb;
+        });
+        const size_t eliteQuota = static_cast<size_t>(std::max(1, archiveCap / 2));
+        for (size_t k = 0; k < std::min(eliteQuota, n); ++k) {
+            if (archive[byElo[k]]) protectedSet.insert(archive[byElo[k]].get());
+        }
+
+        size_t victim = n;
+        int bestSpan = INT_MAX;
+        double bestElo = 1e18;
+        for (size_t i = 1; i + 1 < n; ++i) {
+            const Snapshot* cur = archive[i].get();
+            if (cur != nullptr && protectedSet.count(cur) != 0) continue;
+            const int prevU = archive[i - 1] ? archive[i - 1]->update : 0;
+            const int nextU = archive[i + 1] ? archive[i + 1]->update : 0;
+            const int span = std::max(0, nextU - prevU);
+            const double curElo = cur ? cur->elo : -1e9;
+            if (victim == n || span < bestSpan ||
+                (span == bestSpan && curElo < bestElo)) {
+                victim = i;
+                bestSpan = span;
+                bestElo = curElo;
+            }
+        }
+        if (victim == n) {
+            // 极端情况（如 recentCap >= archiveCap）：在非首尾中淘汰 ELO 最低者。
+            for (size_t i = 1; i + 1 < n; ++i) {
+                const double curElo = archive[i] ? archive[i]->elo : -1e9;
+                if (victim == n || curElo < bestElo) {
+                    victim = i;
+                    bestElo = curElo;
+                }
+            }
+            if (victim == n) victim = 0;
+        }
+        archive.erase(archive.begin() + static_cast<ptrdiff_t>(victim));
+        if (victim < archiveW.size()) {
+            archiveW.erase(archiveW.begin() + static_cast<ptrdiff_t>(victim));
+        }
     }
     if (archiveW.size() != archive.size()) archiveW.assign(archive.size(), 1.0);
     if (recentW.size() != recent.size()) recentW.assign(recent.size(), 1.0);
@@ -2974,6 +3019,14 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 }
                 t.reward += rw;
                 t.terminal = true;
+                // R72：L^tcv 价值截断使用整手终局投入（避免翻前第一步被夹死在 [-0.5BB, +1BB]）。
+                const float finalMe = float(g.st.total[p]) / float(kStartingStack);
+                const float finalOpp = float(g.st.total[1 - p]) / float(kStartingStack);
+                for (int ti : g.stepIdx[p]) {
+                    auto& tr = out[static_cast<size_t>(p)][static_cast<size_t>(ti)];
+                    tr.contribMe = finalMe;
+                    tr.contribOpp = finalOpp;
+                }
             }
             if (g.st.folded == 255) ++stats.showdowns;
             {
@@ -3144,6 +3197,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                         const int index = static_cast<int>(out[static_cast<size_t>(seat)].size());
                         out[static_cast<size_t>(seat)].push_back(std::move(t));
                         g.lastIdx[seat] = index;
+                        g.stepIdx[seat].push_back(index);
                     }
 
                     applyMove(g.st, played, rng);
@@ -3383,6 +3437,14 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
             }
             t.reward += rw;
             t.terminal = true;
+            // R72：终局回填整手最终投入供 L^tcv 使用。
+            const float finalMe = float(g.st.total[p]) / float(kStartingStack);
+            const float finalOpp = float(g.st.total[1 - p]) / float(kStartingStack);
+            for (int ti : g.stepIdx[p]) {
+                auto& tr = out[static_cast<size_t>(p)][static_cast<size_t>(ti)];
+                tr.contribMe = finalMe;
+                tr.contribOpp = finalOpp;
+            }
         }
         if (g.st.folded == 255) ++stats.showdowns;
         {
@@ -3757,6 +3819,7 @@ void collectRollout(const ModelSet& latest, const HistoricalPool* pool, const Ro
                 const int index = static_cast<int>(out[static_cast<size_t>(seat)].size());
                 out[static_cast<size_t>(seat)].push_back(std::move(t));
                 g.lastIdx[seat] = index;
+                g.stepIdx[seat].push_back(index);
             }
             if (g.st.terminal()) finishGame(g);
         }

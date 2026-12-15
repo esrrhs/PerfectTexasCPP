@@ -60,9 +60,9 @@ struct Config {
     // δ1=3），防止"r 很大 + 负优势"时策略损失无界（大 ratio 的坏动作只被
     // 轻推下降，不被标准 PPO 的 min 剪成零梯度，也不被放大成爆梯度）。
     float trinalDelta1 = 0.0f;
-    // R63 P0-2：价值目标截断（论文 L^tcv）。true 时回归目标从 ret 换成
-    // clamp(ret, −contribMe, +contribOpp)：你已经投进去多少，最多亏多少；
-    // 对手投进去多少，你最多赢多少。纯游戏奖励口径下的方差缩减。
+    // R63 P0-2 / R72：价值目标截断（论文 L^tcv）。true 时回归目标从 ret 换成
+    // clamp(ret, −contribMe, +contribOpp)，其中 contribMe/contribOpp 在终局回填为
+    // 整手最终投入（你整手投进去多少最多亏多少，对手投进去多少最多赢多少）。
     bool valueClip = false;
 };
 

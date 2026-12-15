@@ -202,7 +202,9 @@ void usage() {
         "                  （默认 8；>0 时关闭 PFSP 权重，--league-auto 跑全池循环赛\n"
         "                   更新 ELO，K=16 / scale=400）\n"
         "  --league-rr-hands N  循环赛每对成员的手数（默认 200，配对发牌）\n"
+        "  --league-vs-main-only 联赛循环赛只让当前策略与全池交手 + 少量历史交叉校准\n"
         "  --league-elo-scale-bb F  Elo 胜分饱和点 ±F BB/手（默认 10）\n"
+        "  --milestone-every N  每 N 轮单独保存只读里程碑快照到 <out>/milestones/uN（0=关）\n"
         "  --conv-w1/2/3 N  ahNet 的 Conv 通道数（论文 8.6M 网络用 96/192/384）\n"
         "  --gamma F        PPO 折扣因子（默认 0.999，论文口径）\n"
         "  --trinal-clip F  Trinal-Clip 的 delta1（论文 3；0 = 关）\n"
@@ -446,7 +448,7 @@ void savePool(const texas::HistoricalPool& pool, const std::string& dir, bool sh
     }
 }
 
-// 按 update 升序逐个 push，push 会自动重建 recent/archive 的几何分层。
+// R72：按 update 升序完整恢复 archive 与 recent，避免续跑逐个 push 触发二次淘汰失忆。
 void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap, int archiveCap,
               const texas::nn::ModelConfig& mc, bool sharedActor = false) {
     const std::string pdir = dir + "/pool";
@@ -462,7 +464,8 @@ void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap
     }
     std::fclose(csv);
     std::sort(rows.begin(), rows.end());
-    int loaded = 0;
+    std::vector<std::shared_ptr<texas::Snapshot>> loadedSnaps;
+    loadedSnaps.reserve(rows.size());
     for (const auto& [u, e] : rows) {
         auto snap = std::make_shared<texas::Snapshot>();
         bool ok = true;
@@ -482,11 +485,30 @@ void loadPool(texas::HistoricalPool& pool, const std::string& dir, int recentCap
         if (!ok) continue;
         snap->update = u;
         snap->elo = e;
-        pool.push(snap, recentCap, archiveCap);
-        ++loaded;
+        loadedSnaps.push_back(std::move(snap));
     }
-    if (loaded > 0) {
-        std::printf("resumed pool: %d snapshots from %s%s\n", loaded, pdir.c_str(),
+    if (!loadedSnaps.empty()) {
+        pool.recent.clear();
+        pool.recentW.clear();
+        pool.archive.clear();
+        pool.archiveW.clear();
+        const int rCap = std::max(0, recentCap);
+        const int aCap = std::max(1, archiveCap);
+        if (static_cast<int>(loadedSnaps.size()) <= aCap) {
+            pool.archive = loadedSnaps;
+            const size_t rKeep = std::min<size_t>(static_cast<size_t>(rCap), loadedSnaps.size());
+            pool.recent.assign(loadedSnaps.end() - static_cast<ptrdiff_t>(rKeep),
+                               loadedSnaps.end());
+            pool.recentW.assign(pool.recent.size(), 1.0);
+            pool.archiveW.assign(pool.archive.size(), 1.0);
+            pool.rebuildBest(pool.bestK);
+        } else {
+            for (const auto& snap : loadedSnaps) {
+                pool.push(snap, rCap, aCap);
+            }
+        }
+        std::printf("resumed pool: %zu snapshots (recent=%zu, archive=%zu) from %s%s\n",
+                    loadedSnaps.size(), pool.recent.size(), pool.archive.size(), pdir.c_str(),
                     sharedActor ? " (shared actor)" : "");
     }
 }
@@ -942,6 +964,8 @@ int cmdTrain(int argc, char** argv) {
     // （metric 最优检查点）作为一类额外联赛对手入池。吞吐止损：间隔评估的
     // 总手数由 --league-rr-hands 控制，默认每成员 500 手。
     const bool leagueAuto = hasFlag(argc, argv, "--league-auto");
+    const bool leagueVsMainOnly = hasFlag(argc, argv, "--league-vs-main-only");
+    const int milestoneEvery = argInt(argc, argv, "--milestone-every", 0);
     // R70：全池循环赛，每对成员的手数（论文口径默认 200）。
     const int leagueRrHands = argInt(argc, argv, "--league-rr-hands", 200);
     const double leagueEloScaleBb =
@@ -1226,9 +1250,10 @@ int cmdTrain(int argc, char** argv) {
         rcfg.kBest = kBest;
         pool.bestK = kBest;
         pool.rebuildBest(kBest);
-        std::printf("league auto: 全池 round-robin（ELO K=16 scale=400, score ±%.1f BB）"
+        std::printf("league auto: %s（ELO K=16 scale=400, score ±%.1f BB）"
                     " | 每对 %d 手 | K-Best=%d"
                     " | 抽样=%s | 窗口 %d | champion-prob %.2f | PFSP beta=%.1f%s\n",
+                    leagueVsMainOnly ? "主策略全打+历史校准" : "全池 round-robin",
                     leagueEloScaleBb, leagueRrHands, kBest,
                     rcfg.snapshotWeighted ? "PFSP" : "ELO 前 K 均匀",
                     leagueWindow, championProb, leagueBeta,
@@ -1940,30 +1965,57 @@ int cmdTrain(int argc, char** argv) {
                 };
                 constexpr double kEloK = 16.0;
                 constexpr double kEloScale = 400.0;
-                std::printf("         [league] rr: %d 成员全池循环赛（%d 手/对）\n", nMem,
-                            leagueRrHands);
-                for (int a = 0; a < nMem; ++a) {
-                    for (int b = a + 1; b < nMem; ++b) {
-                        texas::nn::Actor A[2], B[2];
-                        pairActors(a, b, A, B);
-                        const uint64_t seed =
-                            97531ULL + static_cast<uint64_t>(u) * 1000003ULL +
-                            static_cast<uint64_t>(a) * 100003ULL +
-                            static_cast<uint64_t>(b);
-                        const texas::EvalResult rr =
-                            texas::evalMatch(A, B, leagueRrHands, seed);
-                        double score = 0.5 + rr.chipsPerHand /
-                                                 (2.0 * double(texas::kBigBlind) *
-                                                  leagueEloScaleBb);
-                        score = std::min(1.0, std::max(0.0, score));
-                        const double ra = rating[static_cast<size_t>(a)];
-                        const double rb = rating[static_cast<size_t>(b)];
-                        const double ea =
-                            1.0 / (1.0 + std::pow(10.0, (rb - ra) / kEloScale));
-                        const double eb =
-                            1.0 / (1.0 + std::pow(10.0, (ra - rb) / kEloScale));
-                        rating[static_cast<size_t>(a)] = ra + kEloK * (score - ea);
-                        rating[static_cast<size_t>(b)] = rb + kEloK * ((1.0 - score) - eb);
+                auto playPair = [&](int a, int b) {
+                    texas::nn::Actor A[2], B[2];
+                    pairActors(a, b, A, B);
+                    const uint64_t seed =
+                        97531ULL + static_cast<uint64_t>(u) * 1000003ULL +
+                        static_cast<uint64_t>(a) * 100003ULL +
+                        static_cast<uint64_t>(b);
+                    const texas::EvalResult rr =
+                        texas::evalMatch(A, B, leagueRrHands, seed);
+                    double score = 0.5 + rr.chipsPerHand /
+                                             (2.0 * double(texas::kBigBlind) *
+                                              leagueEloScaleBb);
+                    score = std::min(1.0, std::max(0.0, score));
+                    const double ra = rating[static_cast<size_t>(a)];
+                    const double rb = rating[static_cast<size_t>(b)];
+                    const double ea =
+                        1.0 / (1.0 + std::pow(10.0, (rb - ra) / kEloScale));
+                    const double eb =
+                        1.0 / (1.0 + std::pow(10.0, (ra - rb) / kEloScale));
+                    rating[static_cast<size_t>(a)] = ra + kEloK * (score - ea);
+                    rating[static_cast<size_t>(b)] = rb + kEloK * ((1.0 - score) - eb);
+                };
+                if (leagueVsMainOnly) {
+                    std::vector<std::pair<int, int>> histPairs;
+                    const int nHist = nMem - 1;
+                    if (nHist >= 2) {
+                        const int maxCalib = std::min(nHist, 6);
+                        const int stride = std::max(1, nHist / maxCalib);
+                        for (int k = 0; k < maxCalib; ++k) {
+                            const int a = 1 + ((u + k * stride) % nHist);
+                            int b = 1 + ((a + (u % (nHist - 1))) % nHist);
+                            if (b == a) b = 1 + (a % nHist);
+                            const int lo = std::min(a, b);
+                            const int hi = std::max(a, b);
+                            if (std::find(histPairs.begin(), histPairs.end(),
+                                          std::make_pair(lo, hi)) == histPairs.end()) {
+                                histPairs.emplace_back(lo, hi);
+                            }
+                        }
+                    }
+                    std::printf("         [league] vs-main: %d 成员（主策略全打 + %zu 对历史校准，%d 手/对）\n",
+                                nMem, histPairs.size(), leagueRrHands);
+                    for (int b = 1; b < nMem; ++b) playPair(0, b);
+                    for (const auto& [a, b] : histPairs) playPair(a, b);
+                } else {
+                    std::printf("         [league] rr: %d 成员全池循环赛（%d 手/对）\n", nMem,
+                                leagueRrHands);
+                    for (int a = 0; a < nMem; ++a) {
+                        for (int b = a + 1; b < nMem; ++b) {
+                            playPair(a, b);
+                        }
                     }
                 }
                 double meanElo = 0.0;
@@ -2018,6 +2070,18 @@ int cmdTrain(int argc, char** argv) {
                     if (learners[s]) learners[s]->saveOptimizers(outDir, s == 0 ? "" : "_s1");
                 }
             }
+        }
+        if (milestoneEvery > 0 && (u % milestoneEvery == 0)) {
+            const std::string mdir = outDir + "/milestones/u" + std::to_string(u);
+            std::error_code mec;
+            std::filesystem::create_directories(mdir, mec);
+            models.actor[0]->saveTo(mdir + "/actor0.pt");
+            if (!sharedActor) {
+                models.actor[1]->saveTo(mdir + "/actor1.pt");
+            }
+            writeActionSpaceMeta(mdir, u, mainElo);
+            std::printf("         [milestone] saved %s\n", mdir.c_str());
+            std::fflush(stdout);
         }
 #ifdef __APPLE__
         // 12-06：每轮清一次 MPS 缓存池。不清的话 allocator 只增不减，
