@@ -12,6 +12,22 @@
 
 ---
 
+## 当前状态（2026-12-20 16:57）
+
+正在训练 `~/models/r72_paper_strict`：论文严格模式（`--ah-net`），全局 **u1,795 / 50,000（3.6%）**，约 **1.15 亿手**。每轮 64,000 手，当前约 **5.06 samples/hand**（约 32.4 万样本/轮）。
+
+| 项 | 现状 |
+|---|---|
+| 训练配方 | `--shared-actor`，`mb=8192`，`epochs=2`，`lr 3e-4→1e-4`，`entropy 0.01→0.002`（10,000 轮退火），历史对手 100%，`recent=8` / `archive=32`，K-Best=8 |
+| 联赛 | `--league-auto --league-vs-main-only`，Elo 饱和点 ±10 BB/手，每对 400 手；当前 Elo **1723** |
+| 内部锚点（u1,790，512 手） | rule **−1,280** / random **+1,299** / solid **−684** 筹码/手 |
+| 外部随跑 | 完整 100 手段合计 **1,700 手，−0.733 ± 0.727 BB/手**（全下 EV 调整）。超大池 >40BB：**87 手 −37.8 BB/手**。u1,701 的 SB 翻前开牌：**平跟 99.3%，加注 0.7%** |
+| 对外基线 | `stn2` + `--preflop-fold-vs-3bet-pct 0.70 --river-bluff-pct 0.50 --river-bluff-max-ratio 0`，**28,993 手 −0.3983 ± 0.0862 BB/手**。当前训练权重尚未替换该基线 |
+| 吞吐 | 最近 100 轮约 **248 手/秒**、**280 秒/轮**（采样 20% / 估值 5% / PPO 更新 75%）。按此速度剩余约 **156 天** |
+| 瓶颈 | **MPS GPU**。训练时 Device Utilization 约 **86–94%**，训练进程约 **0.1–0.2 核 CPU**，footprint 约 **11 GB** |
+
+---
+
 ## 系统架构与训练流水线
 
 ```
@@ -32,12 +48,12 @@
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 4. Trinal-Clip PPO 更新（MPS/CUDA FP32）                                     │
-│    Ltcp（负优势 δ1=3）+ Ltcv（按双方已投入筹码截断价值目标）；熵系数 0       │
+│    Ltcp（负优势 δ1=3）+ Ltcv（按双方已投入筹码截断价值目标）；熵 0.01→0.002 │
 └───────────────────────────────────┬──────────────────────────────────────────┘
                                     ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 5. K-Best 联赛、检查点与监控                                                 │
-│    全池循环赛 Elo（K=8）──► 权重 / Adam 状态 / 历史池 / meta.txt             │
+│    主策略对全池 Elo（K=8，±10 BB）──► 权重 / Adam / 历史池 / meta.txt       │
 │    定期评估 ──► metric_log.csv ──► tools/plot_train.py（curve.png）          │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -76,24 +92,28 @@
 - **奖励**：仅使用终局净筹码游戏奖励（`oracle = 0`），经 GAE（`γ = 0.999`、`λ = 0.95`）计算优势与回报。
 - **策略损失（`L_tcp`）**：正优势走标准 PPO `min(r·Â, clip(r, 1−ε, 1+ε)·Â)`；负优势按论文式 (3) 将比值上界放宽至 `δ1 = 3`（`max(surr, clip(r, 1−ε, δ1)·Â)`）。
 - **价值损失（`L_tcv`）**：按决策时双方已投入筹码截断目标回报 `clamp(R, −contribMe, +contribOpp)`。
-- **单智能体 K-Best Self-Play**：每局只收集学习者座位的样本；对手从全池两两循环赛 Elo（`K = 16`、`scale = 400`）排名前 **K = 8** 的历史快照中均匀抽取。
+- **单智能体 K-Best Self-Play**：每局只收集学习者座位的样本；对手从 Elo 排名前 **K = 8** 的历史快照中抽取。当前联赛只让主策略与全池交手，Elo 饱和点为 ±10 BB/手。
+- **当前退火**：学习率 `3e-4 → 1e-4`，熵系数 `0.01 → 0.002`，在前 10,000 轮线性退火。
 
 ### 4. GPU 加速与实测吞吐
 
-在 **Apple M1 Pro（10 核 CPU、32 GiB 统一内存、16 核 GPU）** 的半系统资源约束（**≤ 5 核 CPU、≤ 16 GiB 内存**）下，8.6M 论文全规模网络（`54,000` 手/轮）实测：
+当前训练在 **Apple M1 Pro（10 核 CPU、32 GiB 统一内存、16 核 GPU）** 上跑 8.6M 网络、`64,000` 手/轮、真实 K=8 历史池、`mb=8192`、`epochs=2`、MPS FP16 采样：
 
-| 运行配置 | 吞吐（手/秒） | 样本/秒 | CPU 占用 | 峰值内存 |
-|---|---:|---:|---:|---:|
-| 空池，`mb=16384`，`epochs=1`，MPS FP16 采样 | **1,464 h/s** | 3,020 samp/s | 0.11 核 | 8.55 GiB |
-| 空池，`mb=16384`，`epochs=4`，MPS FP16 采样 | **515 h/s** | 1,074 samp/s | 0.06 核 | 9.87 GiB |
-| 真实 K=8 历史池 + 每轮落盘（`epochs=1`） | **945 h/s** | 1,938 samp/s | 0.43 核 | 15.20 GiB |
-| 真实 K=8 历史池 + 每轮落盘（`epochs=4`） | **405 h/s** | 826 samp/s | 0.25 核 | 16.00 GiB |
+| 指标 | 现状 |
+|---|---|
+| 吞吐 | 最近 100 轮约 **248 手/秒**、约 **1,241 样本/秒** |
+| 单轮耗时 | 约 **280 秒**（采样 ~55 s / 估值 ~15 s / PPO 更新 ~210 s） |
+| CPU | 训练进程约 **0.1–0.2 核** |
+| GPU | Device Utilization 约 **86–94%** |
+| 内存 | footprint 约 **11 GB** |
+
+速度卡在 GPU 的 PPO 更新，不在 CPU。
 
 ### 5. 断点续跑、定期评估与实时绘图
 
 - **断点续跑（`--resume DIR`）**：每轮落盘 `actor0/1.pt`、`critic0/1.pt`、`actor_opt.pt`、`critic_opt.pt`、`meta.txt`（含 `action_space=9`、`update`、`elo`）以及 `<out>/pool/`（所有快照权重与 `pool.csv`）。续跑自动接续轮次计数、Elo、优化器动量与 K-Best 历史池。
-- **定期评估（`--eval-every N`）**：按间隔运行内部锚点对局（`rule`、`random`、`solid`、`self`）与全池循环赛 Elo，并自动追加 `<out>/metric_log.csv`。
-- **实时绘图**：`tools/plot_train.py` 读取 `metric_log.csv` 与训练日志，输出 4 联监控图（内部锚点、PPO 损失、策略熵/KL、`hands/s` 吞吐与 ETA）。
+- **定期评估（`--eval-every N`）**：按间隔运行内部锚点对局（`rule`、`random`、`solid`、`self`）与主策略对全池的联赛 Elo，并自动追加 `<out>/metric_log.csv`。
+- **实时绘图**：`tools/plot_train.py` 读取 `metric_log.csv`、训练日志和 `ext_metric_log.csv`，输出 2×3 监控图（内部锚点、solid、外部 Slumbot、PPO 损失、策略熵/KL、`hands/s` 吞吐与 ETA）。
 
 ---
 
@@ -123,30 +143,31 @@ ctest --test-dir build --output-on-failure
 ```bash
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 ./build/perfecttexas train \
   --ah-net --shared-actor --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --lr 3e-4 --clip 0.2 --trinal-clip 3 --value-clip --entropy 0 \
+  --lr 3e-4 --lr-final 1e-4 --clip 0.2 --trinal-clip 3 --value-clip \
+  --entropy 0.01 --entropy-final 0.002 --anneal-updates 10000 \
   --gamma 0.999 --gae-lambda 0.95 \
   --device mps --mps-rollout --mps-rollout-fp16 \
   --workers 1 --threads 1 --rollout-batch 4096 \
-  --games 64000 --minibatch 16384 --epochs 1 --updates 50000 \
-  --historical-prob 1.0 --rule-prob 0 --random-prob 0 --solid-prob 0 \
-  --k-best 8 --league-auto \
-  --eval-every 10 --eval-games 512 --league-rr-hands 50 --save-every 1 \
-  --out ~/models/r70_paper
+  --games 64000 --minibatch 8192 --epochs 2 --updates 50000 \
+  --historical-prob 1.0 --recent 8 --archive 32 \
+  --k-best 8 --league-auto --league-vs-main-only \
+  --league-elo-scale-bb 10 --league-rr-hands 400 \
+  --eval-every 10 --eval-games 512 --save-every 1 --milestone-every 100 \
+  --out ~/models/r72_paper_strict
 ```
 
-- **断点续跑**：追加 `--resume ~/models/r70_paper` 即可自动恢复轮次、Elo、Adam 状态与 K-Best 历史池。
-- **4-epoch 口径**：将 `--minibatch 16384 --epochs 1` 改为 `--minibatch 8192 --epochs 4`（满池时内存余量充足，低于 16 GiB）。
+- **断点续跑**：追加 `--resume ~/models/r72_paper_strict` 即可自动恢复轮次、Elo、Adam 状态与 K-Best 历史池。
 
 ### 实时绘制训练曲线
 
 ```bash
 # 单次出图
-python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
-  --log ~/models/r70_paper_train.log -o ~/models/r70_paper/curve.png
+python3 tools/plot_train.py ~/models/r72_paper_strict/metric_log.csv \
+  --log ~/models/r72_paper_strict_watch/main.log -o ~/models/r72_paper_strict/curve.png
 
 # 训练中每 120 秒自动刷新
-python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
-  --log ~/models/r70_paper_train.log -o ~/models/r70_paper/curve.png --watch 120
+python3 tools/plot_train.py ~/models/r72_paper_strict/metric_log.csv \
+  --log ~/models/r72_paper_strict_watch/main.log -o ~/models/r72_paper_strict/curve.png --watch 120
 ```
 
 ### 评测与诊断
@@ -154,13 +175,13 @@ python3 tools/plot_train.py ~/models/r70_paper/metric_log.csv \
 ```bash
 # 内部锚点与模型对打
 ./build/perfecttexas eval --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --resume ~/models/r70_paper --vs solid --hands 4000 --seed 90001
+  --resume ~/models/r72_paper_strict --vs solid --hands 4000 --seed 90001
 ./build/perfecttexas match --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --a ~/models/r70_paper --b ~/models/other --hands 4000 --seed 90001
+  --a ~/models/r72_paper_strict --b ~/models/stn2 --hands 4000 --seed 90001
 
 # 外部 Slumbot 评测（单会话串行，间隔 150ms）
 ./build/perfecttexas slumbot --ah-net --hidden 1019 --conv-w1 96 --conv-w2 192 --conv-w3 384 \
-  --resume ~/models/r70_paper --hands 1500 --temp 0.5 --delay-ms 150 --seed 97001 \
+  --resume ~/models/r72_paper_strict --hands 1500 --temp 0.5 --delay-ms 150 --seed 97001 \
   --log /tmp/ext_s1.csv
 python3 tools/ext_report.py /tmp/ext_s1.csv
 
@@ -186,11 +207,13 @@ python3 tools/ext_report.py /tmp/ext_s1.csv
 | `--games N` / `--updates N` | 512 / 200 | 每轮采样手数 / 总更新轮数 |
 | `--workers N` / `--threads N` | 1 / 0 | 采样线程数 / LibTorch CPU 线程数 |
 | `--minibatch N` / `--epochs N` | 128 或 1024 / 4 | PPO 小批量大小 / 每轮更新迭代次数 |
-| `--lr F` / `--clip F` / `--entropy F` | 1e-3 / 0.2 / 0.01 | Adam 学习率、PPO 裁剪 ε、熵系数（论文：`3e-4` / `0.2` / `0`） |
+| `--lr F` / `--lr-final F` / `--clip F` | 1e-3 / 同 `--lr` / 0.2 | Adam 学习率及退火终点、PPO 裁剪 ε（当前训练：`3e-4 → 1e-4` / `0.2`） |
+| `--entropy F` / `--entropy-final F` / `--anneal-updates N` | 0 / 同 `--entropy` / 0 | 熵系数及退火终点；未显式指定时论文严格模式保持 0。当前训练：`0.01 → 0.002`，10,000 轮 |
 | `--trinal-clip F` / `--value-clip` | 0 / 关 | Trinal-Clip δ1（`3`）与双方投入筹码价值截断 |
 | `--gamma F` / `--gae-lambda F` | 0.999 / 0.95 | 折扣因子与 GAE λ |
 | `--historical-prob F` / `--rule-prob F` / `--k-best K` | 0.30 / 0.15 / 8 | 历史/规则对手比例（默认严格模式把历史强制为 `1.0`）与 Elo 前 K |
-| `--league-auto` / `--league-rr-hands N` | 关 / 200 | 全池循环赛 Elo 更新及每对手数 |
+| `--league-auto` / `--league-vs-main-only` / `--league-rr-hands N` / `--league-elo-scale-bb F` | 关 / 关 / 200 / 10 | 联赛 Elo 更新；当前训练只让主策略对全池，每对 400 手，饱和点 ±10 BB/手 |
+| `--recent N` / `--archive N` / `--milestone-every N` | 8 / 16 / 0 | 历史池滚动窗口、归档容量、里程碑快照间隔（当前训练：`8` / `32` / `100`） |
 | `--eval-every N` / `--eval-games N` | 10 / 512 | 定期内部评估间隔与手数 |
 | `--save-every N` | 1 | 检查点保存间隔（`0` 为不落盘，用于基准测试） |
 | `--out DIR` / `--resume DIR` | `ckpt` / — | 检查点输出目录 / 续跑目录 |
