@@ -22,7 +22,7 @@
 
 ## 环境理解
 
-- 仓库 = `/Users/mingming/project/PerfectTexasCPP`（git，最新提交 `e6505e0` R63 P1-L 尺子审计）。
+- 仓库 = `~/project/PerfectTexasCPP`（git，最新提交 `e6505e0` R63 P1-L 尺子审计）。
 - 流程文件：`docs/GOAL.md`（状态机/队列）、`docs/ITERATION_LEDGER.md`（账本，3573+ 行）、
   `docs/R63_EXECUTION_PLAN.md`（P0/P1/P2 分步与止损线）。
 - 训练三臂在跑（launchd）：main（`~/models/r63_pilot`，PID 28486）、C（`r63_armC`，31842）、
@@ -53,7 +53,7 @@
   `--preflop-aggro-max-raises` 只在 `src/slumbot.cpp:812`（部署侧）生效，训练采样无上限。
 - ★ `cmdPolicyStats`（`src/main.cpp:2239-2247`）**没设 `mc.ahNet`** ⇒ 现在装不上 ah-net 检查点，
   也就给不出「翻前加注分档」这个 pilot 闸门①，需补 ~15 行。
-- 构建参数：`Torch_DIR=/Users/mingming/libtorch/share/cmake/Torch`（`build/CMakeCache.txt` 已证）；
+- 构建参数：`Torch_DIR=~/libtorch/share/cmake/Torch`（`build/CMakeCache.txt` 已证）；
   `--solid-prob` / `--big-pot-opponent` / `--big-pot-threshold` 已在 `src/main.cpp:853/872/885` 解析。
 
 ### 未解决项与下一步

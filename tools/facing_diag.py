@@ -8,6 +8,7 @@ eq 是开天眼胜率（知道对手底牌），因此下面的规则是「完�
 """
 import csv
 import glob
+import os
 import sys
 from collections import defaultdict
 
@@ -163,7 +164,7 @@ def table_loss_decomp(rows):
 def main():
     paths = sys.argv[1:]
     if not paths:
-        paths = glob.glob("/Users/mingming/models/range_r10/facing/*.csv")
+        paths = glob.glob(os.path.expanduser("~/models/range_r10/facing/*.csv"))
     rows = load(sorted(paths))
     print(f"样本：{len(rows)} 个面对下注决策（{len(paths)} 段日志）")
     table_fold_structure(rows)

@@ -101,7 +101,7 @@ P2 归因的核心不是尺寸，而是「学成对宽范围摊牌」（大池�
 
 ```zsh
 --solid-prob 0.30 \
---big-pot-opponent /Users/mingming/models/slumbot_bc --big-pot-threshold 2000
+--big-pot-opponent ~/models/slumbot_bc --big-pot-threshold 2000
 ```
 
 - `--solid-prob` 是 R47 用过的成熟开关；`--big-pot-opponent` 是 R36 的 Slumbot 克隆（留出 acc 0.729）。
@@ -119,7 +119,7 @@ P2 归因的核心不是尺寸，而是「学成对宽范围摊牌」（大池�
 
 ```zsh
 # 1) 打补丁 → 独立构建目录（不碰 build/）
-cd /Users/mingming/project/PerfectTexasCPP
+cd ~/project/PerfectTexasCPP
 cmake -B build_r65 -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$HOME/libtorch
 cmake --build build_r65 -j4
 

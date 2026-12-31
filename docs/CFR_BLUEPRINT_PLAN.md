@@ -95,7 +95,7 @@ infoset 量级 ≈ 4 街 × 32 底池桶 × ~200 街内序列 × 169/8 牌桶 �
   （3 张牌，已知纳什家族）验证可利用度 → 0，再跑 HUNL。
 - **并行**：先单线程验证正确；性能不足时线程池共享 regret 表（atomic add）。
 - **检查点**：每 N 迭代存 regret + stratSum + 哈希表 + 迭代数到
-  `/Users/mingming/models/blueprint_v1/`（禁止 `/tmp`）。
+  `~/models/blueprint_v1/`（禁止 `/tmp`）。
 
 ---
 
@@ -183,7 +183,7 @@ M1–M5 全部实现并跑通；**G1 未过、G2 的 KL 门未过、G3 未裁决
 
 检查点目录格式：`bp.bin`（regret/平均策略）+ `meta.txt`（迭代数/B/R/seed）+ `rng.txt`
 （mt19937_64 全状态，续训逐位可复现）+ `snapshots/bp_<iters>.bin`。
-全部写在 `/Users/mingming/models/`，未使用 `/tmp`。
+全部写在 `~/models/`，未使用 `/tmp`。
 
 ### 8.2 验收门读数
 
@@ -250,32 +250,32 @@ perfect recall 把前街桶序列并入 key）依然正确，但要把可利用�
 ```bash
 # M2/M3：训练 + BR（检查点写 ~/models，禁止 /tmp）
 ./build_rl/perfecttexas blueprint-train --iters 6000000 --save-every 3000000 \
-  --log-every 3000000 --out /Users/mingming/models/blueprint_v3 --seed 20261107
-./build_rl/perfecttexas blueprint-br --bp /Users/mingming/models/blueprint_v3 \
+  --log-every 3000000 --out ~/models/blueprint_v3 --seed 20261107
+./build_rl/perfecttexas blueprint-br --bp ~/models/blueprint_v3 \
   --samples 200 --seed 424242
-./build_rl/perfecttexas blueprint-br --bp /Users/mingming/models/blueprint_v3 \
+./build_rl/perfecttexas blueprint-br --bp ~/models/blueprint_v3 \
   --samples 20 --seed 99001 --self-play-check     # 自洽校验
 
 # M4：蒸馏 + 保真（低 lr + 留出集早停；v4 为验收口径）
-./build_rl/perfecttexas blueprint-distill --bp /Users/mingming/models/blueprint_v3 \
-  --resume /Users/mingming/models/stn2 --out /Users/mingming/models/bp_distill_v4 \
+./build_rl/perfecttexas blueprint-distill --bp ~/models/blueprint_v3 \
+  --resume ~/models/stn2 --out ~/models/bp_distill_v4 \
   --games 2400 --holdout 600 --steps 800 --lr 2e-4 --eval-every 50 --patience 3 \
   --seed 20261109
 # 同口径复测任一检查点（只测不训）
-./build_rl/perfecttexas blueprint-distill --bp /Users/mingming/models/blueprint_v3 \
-  --resume /Users/mingming/models/bp_distill_v4 --out /Users/mingming/models/bp_distill_v4 \
+./build_rl/perfecttexas blueprint-distill --bp ~/models/blueprint_v3 \
+  --resume ~/models/bp_distill_v4 --out ~/models/bp_distill_v4 \
   --games 2400 --holdout 600 --seed 20261109 --eval-only
 
 # 内部锚点 / 蓝图查表策略
 for opp in rule random pro search solid mix; do
-  ./build_rl/perfecttexas eval --resume /Users/mingming/models/bp_distill_v4 \
+  ./build_rl/perfecttexas eval --resume ~/models/bp_distill_v4 \
     --vs $opp --hands 4000 --seed 90001 --temp 0.5
 done
-./build_rl/perfecttexas blueprint-eval --bp /Users/mingming/models/blueprint_v3 \
+./build_rl/perfecttexas blueprint-eval --bp ~/models/blueprint_v3 \
   --vs rule --hands 2000 --seed 90001
 
 # M5：外部分段（单会话串行、delay ≥150ms，禁止并发）
-./build_rl/perfecttexas slumbot --resume /Users/mingming/models/bp_distill_v1 \
+./build_rl/perfecttexas slumbot --resume ~/models/bp_distill_v1 \
   --hands 1500 --temp 0.5 --delay-ms 150 --seed 96001 --log /tmp/bp_ext_s1.csv
 ```
 
@@ -383,7 +383,7 @@ done
 - **M0 只产出诊断，不再单独授权关闭路线**（2026-11-08 修订）：是否关线由 R2 的"瘦 key"
   对照 + 外部结果决定；不蒸馏、不占外部通道、不写 README 进度条这三条仍然生效。
 - 外部通道只给 M-1（量准基线）和 M3；其余阶段全部内部评估。
-- 所有检查点写 `/Users/mingming/models/`，禁止 `/tmp`；M0 的临时表用 `bp_bench_*` 并在实验后删除。
+- 所有检查点写 `~/models/`，禁止 `/tmp`；M0 的临时表用 `bp_bench_*` 并在实验后删除。
 - 一次只跑一条外部会话；分段 1500 手、delay ≥150 ms、禁并发。
 
 ### 9.5 如果 M0 失败（备选，需另行确认）
@@ -470,17 +470,17 @@ done
 # 训练矩阵（6 组并行，各 ~12~21 分钟）
 for B in 8 64 256; do for R in 0 1; do
   ./build_rl/perfecttexas blueprint-train --iters 30000000 --save-every 10000000 \
-    --log-every 10000000 --out /Users/mingming/models/m0/b${B}_r${R} \
+    --log-every 10000000 --out ~/models/m0/b${B}_r${R} \
     --buckets $B --recall $R --seed 777
 done; done
 # BR（N=1000，各 ~5~9 分钟）
-./build_rl/perfecttexas blueprint-br --bp /Users/mingming/models/m0/b256_r1 \
+./build_rl/perfecttexas blueprint-br --bp ~/models/m0/b256_r1 \
   --samples 1000 --seed 424242 --by-street
 # 最优配置续 60M（recall/B/R 自动跟随检查点）
-./build_rl/perfecttexas blueprint-train --resume /Users/mingming/models/m0/b256_r1 \
+./build_rl/perfecttexas blueprint-train --resume ~/models/m0/b256_r1 \
   --iters 30000000 --save-every 10000000 --log-every 10000000 \
-  --out /Users/mingming/models/m0/b256_r1_60m --seed 777
-./build_rl/perfecttexas blueprint-br --bp /Users/mingming/models/m0/b256_r1_60m \
+  --out ~/models/m0/b256_r1_60m --seed 777
+./build_rl/perfecttexas blueprint-br --bp ~/models/m0/b256_r1_60m \
   --samples 1000 --seed 424242 --by-street
 ```
 

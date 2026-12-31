@@ -106,16 +106,16 @@
   等有足够功效的裁决手段再用。
 - **可复现**（ctrl 臂；man 臂把 `--spammer-prob 0 --maniac-prob 0` 换成 `0.04 / 0.08`）：
   ```
-  ./build_rl/perfecttexas train --resume /Users/mingming/models/stn2 --updates 1500 --games 512 \
+  ./build_rl/perfecttexas train --resume ~/models/stn2 --updates 1500 --games 512 \
     --workers 2 --oracle-coef 0.30 --league 0.15 --rule-prob 0.08 --random-prob 0.05 \
     --solid-prob 0.35 --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 \
-    --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0 --out /Users/mingming/models/abl_ctrl
+    --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0 --out ~/models/abl_ctrl
   ```
   自对局概率是残差（`1 − 其余概率和`），没有独立开关；完整配比以训练日志首行的
   `league:` 行为准（`~/models/abl_ctrl.log`、`~/models/abl_man.log`）。
   ```
-  sh tools/fastloop.sh /Users/mingming/models/abl_ctrl
-  ./build_rl/perfecttexas slumbot --resume /Users/mingming/models/abl_ctrl --hands 1500 \
+  sh tools/fastloop.sh ~/models/abl_ctrl
+  ./build_rl/perfecttexas slumbot --resume ~/models/abl_ctrl --hands 1500 \
     --temp 0.5 --delay-ms 150 --seed 96006 --log ~/models/ext_stn2/s96006_abl_ctrl.csv
   ```
 
@@ -189,12 +189,12 @@
   （与 R4 的结论一致）。该开关保留在代码里但默认 0，并列入 README 关闭项。
 - **可复现**：
   ```
-  ./build_rl/perfecttexas train --resume /Users/mingming/models/stn2 --updates 1500 --games 512 \
+  ./build_rl/perfecttexas train --resume ~/models/stn2 --updates 1500 --games 512 \
     --workers 2 --seed 10101 --oracle-coef 0.30 --league 0.15 --rule-prob 0.08 --random-prob 0.05 \
     --solid-prob 0.35 --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 \
     --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0 --pot-adv-weight 1.0 \
-    --eval-every 250 --out /Users/mingming/models/r4_potw
-  sh tools/fastloop.sh /Users/mingming/models/r4_potw
+    --eval-every 250 --out ~/models/r4_potw
+  sh tools/fastloop.sh ~/models/r4_potw
   ```
 
 ### R6 — 2026-11-09 — 辅助权益校准头（训练臂，**拒绝**）
@@ -220,12 +220,12 @@
   这条与 R5 一起把“在训练侧补范围信息”的低成本路子排除了。
 - **可复现**：
   ```
-  ./build_rl/perfecttexas train --resume /Users/mingming/models/stn2 --updates 1500 --games 512 \
+  ./build_rl/perfecttexas train --resume ~/models/stn2 --updates 1500 --games 512 \
     --workers 2 --seed 10101 --oracle-coef 0.30 --league 0.15 --rule-prob 0.08 --random-prob 0.05 \
     --solid-prob 0.35 --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 \
     --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0 --aux-equity-coef 0.3 \
-    --eval-every 250 --out /Users/mingming/models/r6_aux
-  sh tools/fastloop.sh /Users/mingming/models/r6_aux
+    --eval-every 250 --out ~/models/r6_aux
+  sh tools/fastloop.sh ~/models/r6_aux
   ```
 
 ### R7 — 2026-11-09 — 风险调整回报（训练臂，**拒绝**）
@@ -254,18 +254,18 @@
   `abl_ctrl` 的 1500 手崩溃筛查（seed 96010），它同时是 R9 的对照。
 - **可复现**：
   ```
-  ./build_rl/perfecttexas train --resume /Users/mingming/models/stn2 --updates 1500 --games 512 \
+  ./build_rl/perfecttexas train --resume ~/models/stn2 --updates 1500 --games 512 \
     --workers 2 --seed 10101 --oracle-coef 0.30 --league 0.15 --rule-prob 0.08 --random-prob 0.05 \
     --solid-prob 0.35 --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 \
     --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0 --reward-power 0.5 \
-    --eval-every 250 --out /Users/mingming/models/r7_sqrt
-  sh tools/fastloop.sh /Users/mingming/models/r7_sqrt
+    --eval-every 250 --out ~/models/r7_sqrt
+  sh tools/fastloop.sh ~/models/r7_sqrt
   ```
 
 ### R8 评估 — 2026-11-09 — 天眼教师（PerfectDou 式）可行性，**不开**
 
 - **触发**：外部提出“用开天眼的东西实现纳什均衡去指导 RL”，参考同级 `PerfectDouCpp`。
-- **参考实现实测**（`/Users/mingming/project/PerfectDouCpp`）：
+- **参考实现实测**（`~/project/PerfectDouCpp`）：
   - 完美信息只进 **critic**：`src/ddz/features.cpp:105-109` 把对手手牌矩阵与 `minSteps` 写进 `extra`，
     `src/torch_nn/models.h:56-71` 中只有 `CriticImpl` 接收 `extra`，Actor 不接收。
   - 天眼还以**势函数差分奖励**进入策略：`src/algo/rollout.cpp:269-285` 用三家手牌算 `oracleAdvantage`，
@@ -385,12 +385,12 @@
 - **状态**：`--oracle-exact` 代码保留、默认关。
 - **可复现**：
   ```
-  ./build_rl/perfecttexas train --resume /Users/mingming/models/stn2 --updates 1500 --games 512 \
+  ./build_rl/perfecttexas train --resume ~/models/stn2 --updates 1500 --games 512 \
     --workers 2 --seed 10101 --oracle-coef 0.30 --league 0.15 --rule-prob 0.08 --random-prob 0.05 \
     --solid-prob 0.35 --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 \
     --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0 --oracle-exact \
-    --eval-every 250 --out /Users/mingming/models/r9_exact
-  sh tools/fastloop.sh /Users/mingming/models/r9_exact
+    --eval-every 250 --out ~/models/r9_exact
+  sh tools/fastloop.sh ~/models/r9_exact
   ```
 
 ### R10 — 2026-11-09 — 范围预测（有监督）· 第 1 步离线精度【进行中】
@@ -495,12 +495,12 @@
   ```
   cmake -S . -B build_rl -DCMAKE_BUILD_TYPE=Release
   cmake --build build_rl --target ptx_range_data -j4
-  ./build_rl/ptx_range_data --resume /Users/mingming/models/stn2 --games 4000 \
-    --seed 91001 --out /Users/mingming/models/range_r10/ds_91001.bin
-  python3 tools/range_train.py /Users/mingming/models/range_r10/ds_91001.bin \
+  ./build_rl/ptx_range_data --resume ~/models/stn2 --games 4000 \
+    --seed 91001 --out ~/models/range_r10/ds_91001.bin
+  python3 tools/range_train.py ~/models/range_r10/ds_91001.bin \
     --epochs 120 --rank 16
   # MDF 基线（对 4 段外部日志重放，需新编译的 perfecttexas）
-  ./build_rl/perfecttexas slumbot-analyze --csv /Users/mingming/models/ext_stn2/s1.csv
+  ./build_rl/perfecttexas slumbot-analyze --csv ~/models/ext_stn2/s1.csv
   ```
 
 #### R10 第二批数据 + 街加权重训（2026-11-09 11:20）
@@ -588,11 +588,11 @@
   ./build_rl/perfecttexas slumbot-analyze --csv ~/models/ext_stn2/s1.csv \
     --dump-facing ~/models/range_r10/facing/s1.csv
   python3 tools/facing_diag.py
-  ./build_rl/perfecttexas train --resume /Users/mingming/models/stn2 --updates 1500 --games 512 \
+  ./build_rl/perfecttexas train --resume ~/models/stn2 --updates 1500 --games 512 \
     --workers 2 --seed 10101 --oracle-coef 0.30 --league 0.15 --rule-prob 0.08 --random-prob 0.05 \
     --solid-prob 0.30 --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 \
     --folder-prob 0.07 --spammer-prob 0 --maniac-prob 0.05 --eval-every 250 \
-    --out /Users/mingming/models/r11_bluff
+    --out ~/models/r11_bluff
   ```
 
 - **结果（2026-11-09 11:20，快速环，16k H2H vs `stn2`，seed 424242）**：
@@ -3138,7 +3138,7 @@ argv 分词自检通过（R62 v1 事故的反面）。
 
 #### P2 外部终审的就绪核对（0 算力，仅读文件/源码，未联网）
 
-- **旧模板不可直接用**：`~/models/r61_12k_chain.sh` 里 `cd /Users/mingming/project/PerfectTexasCPP`
+- **旧模板不可直接用**：`~/models/r61_12k_chain.sh` 里 `cd ~/project/PerfectTexasCPP`
   （旧路径已不存在，现仓库为 `TexasMCCFR`）且调用 `./build_rl/perfecttexas`（11-15 旧构建）。
 - **正确二元组**：R63 是 AlphaHoldem 表征，外部必须用 `build/perfecttexas`（11-28 构建）并显式带
   `--ah-net`（`src/main.cpp:5135` 读开关、`:5141` 加载；`:1512` 注释「ahNet 检查点评估时要显式传 --ah-net」）。
@@ -3241,7 +3241,7 @@ argv 分词自检通过（R62 v1 事故的反面）。
   E ~6.5 天（12-06 ~05:20，剩 335.8k）、B ~11.0 天（12-10 ~17:00，剩 344.8k）。
 - **P2 就绪核查（只读，未启动）**：依赖齐全 —— `build/perfecttexas`（11-28 11:44）、
   `tools/ext_report.py`、`tools/ext_power.py`、`~/models/stn2`、`~/models/ext_stn2`（97 份 CSV）。
-  **风险 1**：旧 12k 链条脚本（r45/r55/r56/r61/r62/m6）硬编码 `/Users/mingming/project/PerfectTexasCPP`
+  **风险 1**：旧 12k 链条脚本（r45/r55/r56/r61/r62/m6）硬编码 `~/project/PerfectTexasCPP`
   + `build_rl/perfecttexas`，该路径已不存在（项目现为 `TexasMCCFR`）→ P2 严禁复用，必须改
   `TexasMCCFR/build/perfecttexas`。**风险 2（已排除）**：`slumbot` 解析 `--ah-net`（R63 四臂必带），
   但 `--conv-w1/2/3` 只在 train 解析；实测 E（2× conv）best 在默认宽度下可正常加载，并对 solid
@@ -3370,7 +3370,7 @@ argv 分词自检通过（R62 v1 事故的反面）。
   `--ah-net`（`src/main.cpp:547`）；`ext_report.py` 输出确为 `点估计 ±x.xxxx BB/手`，停闸正则
   可匹配。**本轮未产生任何外部机时。**
 - **P1 验收工具修复（同轮低成本前置）**：`~/models/r59_h2h.sh` 同样坏在改名（`cd
-  /Users/mingming/project/PerfectTexasCPP`）且不传 `--ah-net` ⇒ 对 R63 臂会空跑/加载失败。
+  ~/project/PerfectTexasCPP`）且不传 `--ah-net` ⇒ 对 R63 臂会空跑/加载失败。
   新建 `~/models/r63_p1_accept.sh <CKPT> <TAG>`（16k H2H：`match --hands 8000` + 按 `pot>=4000`
   分桶；三锚点 solid 4000 / rule 2000 / random 2000，seed 31337；A 侧必带 `--ah-net`，B 侧按
   `main.cpp:1639` **不带** `--b-ah-net`）。已冒烟：C/best vs stn2 4 手跑通（8 手、分座位输出正常），
@@ -4356,7 +4356,7 @@ seg 日志本地计数 10,148（≈0.45 upd/s，含启动开销）；load 5.77�
 
 **验收队列状态（未到期，不启动）**：两臂 50.0% / 46.8%，均未跑满 ⇒ 16k H2H + 三锚点（`r65_accept.sh`）、外部 1,500 手「继续率 vs MDF」表**不具备执行条件**，按预登记 ①②③ 顺序等全量终点后执行。工具就绪复核：`r65_accept.sh` `bash -n` 通过，`build_r65/perfecttexas` 在、`stn2` 检查点权重（actor0.pt 2.45MB）在。
 
-**路径更正（供后续看护，历史条目）**：R65 当时用户指令中的 `/Users/mingming/project/PerfectTexasCPP` 在本机不存在；当时实际仓库为 **`/Users/mingming/project/TexasMCCFR`**（git remote `esrrhs/TexasMCCFR`，launchd 沿用 `com.perfecttexas.*` 名称）。**12-05 项目已改回 `PerfectTexasCPP`，当前路径以本文件末尾「项目改名」段为准。**
+**路径更正（供后续看护，历史条目）**：R65 当时用户指令中的 `~/project/PerfectTexasCPP` 在本机不存在；当时实际仓库为 **`~/project/TexasMCCFR`**（git remote `esrrhs/TexasMCCFR`，launchd 沿用 `com.perfecttexas.*` 名称）。**12-05 项目已改回 `PerfectTexasCPP`，当前路径以本文件末尾「项目改名」段为准。**
 
 **未做**：未启动任何新实验、未重启旧链、未改配方、未覆盖已有结果、未花外部机时；所有 STOP 标志保留。policy-stats 只读 `/tmp` 权重快照，未触碰 `~/models/r65_*` 权重与既有 CSV。
 
@@ -4827,7 +4827,7 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 
 ### 0. 停摆核对（实测，非印象）
 
-- 项目实际路径是 `/Users/mingming/project/PerfectTexasCPP`（不存在 `PerfectTexasCPP`）。
+- 项目实际路径是 `~/project/PerfectTexasCPP`（不存在 `PerfectTexasCPP`）。
 - R66 训练 **12-05 04:42:38 rc=0 跑满 10,000**（`.r66_shared.done` + `r66_shared_report.txt` 同秒落盘）；04:42–06:02 **无验收进程**，launchd `com.perfecttexas.r66shared` 因 `KeepAlive` 每 10 s 重入并因 DONE_FLAG 立即退出（空转但不烧 CPU）。
 - 06:02 `launchctl bootout gui/$UID/com.perfecttexas.r66shared` rc=0，条目已清除；`ps` 无 perfecttexas 残留，CPU/外部通道均空闲。
 - 判定：**流水线停摆**（脚本跑完未接续），不是进程被 kill。
@@ -4935,7 +4935,7 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 
 ### 0. 停摆核对（实测，非印象）
 
-- 项目实际路径 `/Users/mingming/project/PerfectTexasCPP`（`PerfectTexasCPP` 不存在）。
+- 项目实际路径 `~/project/PerfectTexasCPP`（`PerfectTexasCPP` 不存在）。
 - **训练在跑**：PID 53644（父 53633 = `r66_shared_chain.sh`，caffeinate 53645），STAT R / CPU 102%；12-05 09:44:43 从 u10,000 续训。
 - 推进证据：`metric_log.csv` 末行 u13,400（mtime 11:57，eval 每 200 一次）；`seg_20261205_094443.log` 末行 u13,593（mtime 12:04）；段内 error/NaN **0**；均速 **0.426 upd/s**（09:44:43→12:04:15），剩 47,442 ⇒ **ETA ≈12-06 19:00**；load 5.56（10 核）、磁盘剩 455Gi。
 - **外部评测已结束**：`com.perfecttexas.r66ext` 09:45 启动、11:39 跑满 1,600 手（s96810/s96811），`.r66ext.done` 已落盘，进程已退出 ⇒ 外部通道当前空闲。
@@ -5271,7 +5271,7 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 | 对照基线 | `stn2` 裸配 −0.6329 ± 0.1056（30,088 手）⇒ 差值 **+0.2347 = 1.72σ** |
 | 预登记线 | 2σ 需 ≥+0.2726 → **不过**；绝对门 −0.22 → **不过**（差 2.07σ） |
 | 机制佐证 | R54 逐决策反事实 **+0.247 ± 0.114（2.2σ）**；R52 把河牌分量从 +0.195 下调至 ≈−0.02 ⇒ 真正存活的是**翻前弃 3-bet 纪律** |
-| 权重 | 同一份 `/Users/mingming/models/stn2`（R43 不是另一个检查点，只是加三个部署开关） |
+| 权重 | 同一份 `~/models/stn2`（R43 不是另一个检查点，只是加三个部署开关） |
 
 ### 2. 归因
 
@@ -5321,7 +5321,7 @@ build_r65/perfecttexas slumbot --resume ~/models/r65_main_s2 --hands 1500 \
 ### 3. 裁决
 
 - 本文件与 `docs/GOAL.md` 中**历史条目**出现的 `TexasMCCFR` 是当时路径，保留原文不改写；
-  当前实际路径一律以本段为准：**`/Users/mingming/project/PerfectTexasCPP`**。
+  当前实际路径一律以本段为准：**`~/project/PerfectTexasCPP`**。
 - 此后新增脚本/文档的路径引用必须用新名；旧 R63 链条脚本已失效，不复活。
 
 ### 4. 本轮未做
@@ -5800,7 +5800,7 @@ Trinal-Clip δ1=3、γ=0.999、lr 3e-4、clip 0.2、熵 0 一律不动；训练�
 
 **② 16k H2H vs stn2：在本仓库已不可执行（口径缺口，须记档）**
 `src/main.cpp:318–395` 在 19→9 槽之后**拒绝**无 `meta.txt` 的旧检查点（实测
-`!! /Users/mingming/models/stn2: 检查点没有动作空间版本标记 —— 动作空间不兼容（19 槽旧检查点已作废）`）。
+`!! ~/models/stn2: 检查点没有动作空间版本标记 —— 动作空间不兼容（19 槽旧检查点已作废）`）。
 注释原文：「19 槽 -> 9 槽之后，**参数形状完全没变**（动作数只体现在 logits 的维度上）……旧检查点会被
 『严格加载成功』并静默产出垃圾策略」⇒ **绕开 guard 也无意义**。
 ⇒ 「16k H2H vs stn2」与「Δsolid vs stn2」这两把内部尺子，对**所有 9 槽时代的新臂永久失效**；
@@ -6524,7 +6524,7 @@ Trinal-Clip δ1=3、γ=0.999、lr 3e-4、clip 0.2、熵 0 一律不动；训练�
 
 ### 30.2 事故：`build/` 被删（非本流水线操作）
 
-- **证据**：`/tmp/divvy_clean_build.sh`（21:53 创建，作用是清理 `/Users/mingming/project` 下未跟踪的 `build*/target/dist/...` 目录）在 `/tmp/project-cleanup-c.log` **第 74 行**记 `DEL ./PerfectTexasCPP/build` ⇒ 整个 `build/`（含 `perfecttexas` 与 `perfecttexas_tests`）被 `rm -rf`。这是**另一个任务的仓库级清理**误伤本项目的产物目录。
+- **证据**：`/tmp/divvy_clean_build.sh`（21:53 创建，作用是清理 `~/project` 下未跟踪的 `build*/target/dist/...` 目录）在 `/tmp/project-cleanup-c.log` **第 74 行**记 `DEL ./PerfectTexasCPP/build` ⇒ 整个 `build/`（含 `perfecttexas` 与 `perfecttexas_tests`）被 `rm -rf`。这是**另一个任务的仓库级清理**误伤本项目的产物目录。
 - **对在跑任务的影响**：①训练 PID 64018 仍持有**已删除的 inode**继续跑，`ps`/`lsof` 可见二进制路径为 `.../build/perfecttexas` 但该文件已不存在 ⇒ 表面无感；②**watcher 每 30 upd 重启一次二进制**（段链 59 段即证据），下一次段界（≈23:29，30 upd × ~197 s）必然 `no such file` 失败 ⇒ 若未处置，流水线会在段界静默停摆；③21:54 抽出的 `/tmp/r73_u6000_ckpt` + 4 手冒烟（`smoke4.csv`）通过后启动的 **u6,000 外部 1,500 手评测**，在 21:56 只写出 **2 手**（`r73_u6000_ext/r73_u6000_s96901.csv` 211 B）后再无增长、**无 slumbot/ext_watch 进程存活、`run_s96901.log` 只有表头、无任何错误记录**；网络侧复测 `https://slumbot.com` = **HTTP 200 / 1.19 s** ⇒ 中断点与二进制消失时间吻合，判为**同一事故致死**，不是 Slumbot 侧故障。
 - **处置**：按 README 口径重建 —— `cmake -S . -B build -DCMAKE_PREFIX_PATH=$HOME/libtorch -DCMAKE_BUILD_TYPE=Release && cmake --build build -j6`，**RC=0**（22:03），`build/perfecttexas` **1,651,472 B**（与在跑 inode 的字节数完全一致）、`build/perfecttexas_tests` 1,402,208 B；以 `policy-stats --resume /tmp/r73_probe_u6000 --hands 4000` 冒烟通过 ⇒ 权重加载 / 前向 / 统计路径正常，watcher 段界可正常接续。**未改任何源码**（`git status` 仅原有 3 个改动：`docs/GOAL.md`、`docs/ITERATION_LEDGER.md`、`tools/ext_watch.py`）。
 - **遗留风险**：该清理脚本仍在 `/tmp`，若再次运行会重复删 `build/`。建议（待裁决）把本项目构建目录改名加入跟踪或让清理脚本排除 `project/PerfectTexasCPP`。

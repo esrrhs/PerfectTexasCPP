@@ -278,7 +278,7 @@ BB 面对开牌弃牌率 15.2% → 58.0%。离线类表只是把 8.4 µs 的 MC 
 # 1) 训练侧 CPU 分解（epochs 差分；每次 8 updates × 512 局）
 for E in 0 1 2 4; do
   /usr/bin/time -l ./build_rl/perfecttexas train \
-    --resume /Users/mingming/models/stn2 --updates 8 --games 512 --workers 2 \
+    --resume ~/models/stn2 --updates 8 --games 512 --workers 2 \
     --epochs "$E" --oracle-coef 0.30 --oracle-exact \
     --league 0.15 --rule-prob 0.08 --random-prob 0.05 --solid-prob 0.35 \
     --tight-prob 0.05 --trapper-prob 0.05 --shark-prob 0.15 --folder-prob 0.07 \
@@ -287,13 +287,13 @@ done
 # real/user/sys 在 /usr/bin/time -l 输出的最前 4 行
 
 # 2) rollout 采样剖析（单线程，512 局 × 8 reps）
-/tmp/rollbench /Users/mingming/models/stn2 512 8 &
+/tmp/rollbench ~/models/stn2 512 8 &
 sample $! 6 -file /tmp/rb.sample
 
 # 3) 部署路径实测（无网络）
-./build_rl/perfecttexas match --a /Users/mingming/models/stn2 --b /Users/mingming/models/stn2 \
+./build_rl/perfecttexas match --a ~/models/stn2 --b ~/models/stn2 \
   --hands 2000 --seed 7 --a-temp 0.5 --b-temp 0.5
-./build_rl/perfecttexas match --a /Users/mingming/models/stn2 --b /Users/mingming/models/stn2 \
+./build_rl/perfecttexas match --a ~/models/stn2 --b ~/models/stn2 \
   --hands 20 --seed 7 --a-temp 0.5 --b-temp 0.5      # 隔离启动固定成本
 
 # 4) 6/7 张秩表采样误差（精确枚举 vs 1.5M/2M 采样）
@@ -315,7 +315,7 @@ sample $! 6 -file /tmp/rb.sample
 编译 `rollbench/nnbench` 的模板：
 
 ```bash
-T=/Users/mingming/libtorch; C=/Users/mingming/project/PerfectTexasCPP
+T=~/libtorch; C=~/project/PerfectTexasCPP
 c++ -O3 -DNDEBUG -std=c++20 -arch arm64 -DUSE_C10D_GLOO -DUSE_DISTRIBUTED \
   -DUSE_RPC -DUSE_TENSORPIPE -I $C/include -isystem $T/include \
   -isystem $T/include/torch/csrc/api/include SRC.cpp $C/build_rl/libperfecttexas_core.a \

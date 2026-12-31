@@ -12,9 +12,9 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN="$ROOT/build_rl/perfecttexas"
 CAND=${1:?用法: tools/fastloop.sh <候选检查点> [对照检查点]}
-BASE=${2:-/Users/mingming/models/stn2}
-CSV1=/Users/mingming/models/ext_stn2/s1.csv
-CSV2=/Users/mingming/models/ext_stn2/s2.csv
+BASE=${2:-$HOME/models/stn2}
+CSV1=$HOME/models/ext_stn2/s1.csv
+CSV2=$HOME/models/ext_stn2/s2.csv
 TMP="${TMPDIR:-/tmp}/fastloop_$$.csv"
 
 echo "[1/4] H2H vs ${BASE}（8000 手 ×2 座位 = 16k 手，固定 seed 424242）"

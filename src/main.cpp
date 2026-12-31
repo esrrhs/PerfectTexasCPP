@@ -5972,7 +5972,7 @@ int cmdBlueprintTrain(int argc, char** argv) {
     const uint64_t iters = argU64(argc, argv, "--iters", 20000000ULL);
     const uint64_t saveEvery = std::max<uint64_t>(1, argU64(argc, argv, "--save-every", 2000000ULL));
     const uint64_t logEvery = std::max<uint64_t>(1, argU64(argc, argv, "--log-every", 1000000ULL));
-    const std::string outDir = argStr(argc, argv, "--out", "/Users/mingming/models/blueprint_v1");
+    const std::string outDir = argStr(argc, argv, "--out", "models/blueprint_v1");
     const std::string resumeDir = argStr(argc, argv, "--resume", "");
     int buckets = argInt(argc, argv, "--buckets", texas::kDefaultBuckets);
     int raiseCap = argInt(argc, argv, "--raise-cap", texas::kDefaultRaiseCap);
@@ -6144,7 +6144,7 @@ int cmdBlueprintTrain(int argc, char** argv) {
 }
 
 int cmdBlueprintBr(int argc, char** argv) {
-    const std::string bp = argStr(argc, argv, "--bp", "/Users/mingming/models/blueprint_v1");
+    const std::string bp = argStr(argc, argv, "--bp", "models/blueprint_v1");
     const int samples = argInt(argc, argv, "--samples", 2000);
     const uint64_t seed = argU64(argc, argv, "--seed", 20261107ULL);
     const bool explicitB = argValue(argc, argv, "--buckets", nullptr) != nullptr;
@@ -6446,9 +6446,9 @@ void resolveBlueprintPath(const std::string& bp, std::string& binPath, int& buck
 }
 
 int cmdBlueprintDistill(int argc, char** argv) {
-    const std::string bp = argStr(argc, argv, "--bp", "/Users/mingming/models/blueprint_v3");
-    const std::string resume = argStr(argc, argv, "--resume", "/Users/mingming/models/stn2");
-    const std::string outDir = argStr(argc, argv, "--out", "/Users/mingming/models/bp_distill_v1");
+    const std::string bp = argStr(argc, argv, "--bp", "models/blueprint_v3");
+    const std::string resume = argStr(argc, argv, "--resume", "models/stn2");
+    const std::string outDir = argStr(argc, argv, "--out", "models/bp_distill_v1");
     const int games = argInt(argc, argv, "--games", 1200);
     const int holdout = argInt(argc, argv, "--holdout", 300);
     const int steps = argInt(argc, argv, "--steps", 400);
@@ -6615,7 +6615,7 @@ texas::Move scriptMove(const std::string& vs, const texas::HUState& s, texas::Rn
 }
 
 int cmdBlueprintEval(int argc, char** argv) {
-    const std::string bp = argStr(argc, argv, "--bp", "/Users/mingming/models/blueprint_v3");
+    const std::string bp = argStr(argc, argv, "--bp", "models/blueprint_v3");
     const std::string resume = argStr(argc, argv, "--resume", "");
     const int hands = argInt(argc, argv, "--hands", 2000);
     const uint64_t seed = argU64(argc, argv, "--seed", 90001ULL);
@@ -6875,7 +6875,7 @@ int cmdBpAbstractBuild(int argc, char** argv) {
     const int kmeansIters = argInt(argc, argv, "--iters", 32);
     const int verifyHands = argInt(argc, argv, "--verify-hands", 4000);
     const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
-    const std::string outPath = argStr(argc, argv, "--out", "/Users/mingming/models/bpabs/turn_v1.bin");
+    const std::string outPath = argStr(argc, argv, "--out", "models/bpabs/turn_v1.bin");
     const int maxClasses = argInt(argc, argv, "--max-classes", 0);  // 0 = 不限
     const std::string schemeName = argStr(argc, argv, "--scheme", "pure");
     const int strengthGroups = argInt(argc, argv, "--strength-groups", 16);
@@ -7962,7 +7962,7 @@ int cmdRangeBcScore(int argc, char** argv);
 int cmdCfrBlendProbe(int argc, char** argv);
 int main(int argc, char** argv) {
     if (std::strcmp(argv[1], "cfr-blend-probe") == 0) {
-        const std::string model = argStr(argc, argv, "--model", "/Users/mingming/models/stn2");
+        const std::string model = argStr(argc, argv, "--model", "models/stn2");
         const int trials = argInt(argc, argv, "--trials", 40);
         const int iters = argInt(argc, argv, "--iters", 100);
         const double K = argDouble(argc, argv, "--k", 100.0);
@@ -8062,7 +8062,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::strcmp(argv[1], "range-bc-score") == 0) {
-        const std::string bcDir = argStr(argc, argv, "--bc", "/Users/mingming/models/slumbot_bc");
+        const std::string bcDir = argStr(argc, argv, "--bc", "models/slumbot_bc");
         const std::vector<std::string> csvs = argValues(argc, argv, "--csv");
         const int maxHands = argInt(argc, argv, "--max-hands", 60);
         const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
@@ -8567,7 +8567,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::strcmp(argv[1], "range-bc-compare") == 0) {
-        const std::string bcDir = argStr(argc, argv, "--bc", "/Users/mingming/models/slumbot_bc");
+        const std::string bcDir = argStr(argc, argv, "--bc", "models/slumbot_bc");
         const int trials = argInt(argc, argv, "--trials", 40);
         const int samples = argInt(argc, argv, "--samples", 256);
         const uint64_t seed = argU64(argc, argv, "--seed", 20261114ULL);
