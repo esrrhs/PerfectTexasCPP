@@ -164,6 +164,30 @@ def run_eval(args, upd):
             flush=True,
         )
 
+        if stat["hands"] < args.hands:
+            min_hands = max(1, int(args.hands * args.min_hands_ratio))
+            level = "ALERT" if stat["hands"] < min_hands else "WARN"
+            print(
+                f"[{time.strftime('%F %T')}] [{level}] partial eval u{upd}: "
+                f"got {stat['hands']}/{args.hands} hands (< {min_hands} threshold), "
+                f"check network/Slumbot API errors: {raw_csv}",
+                flush=True,
+            )
+
+        # 离线导出「面对下注」逐决策 CSV（零外部调用），便于后续计算继续率 vs MDF。
+        if not args.no_dump_facing:
+            facing_csv = os.path.splitext(raw_csv)[0] + ".facing.csv"
+            acmd = [args.bin, "slumbot-analyze", "--csv", raw_csv, "--dump-facing", facing_csv]
+            ap = subprocess.run(acmd, env=env, capture_output=True, text=True)
+            if ap.returncode == 0 and os.path.exists(facing_csv):
+                print(f"[{time.strftime('%F %T')}] facing u{upd}: wrote {facing_csv}", flush=True)
+            else:
+                print(
+                    f"[{time.strftime('%F %T')}] [WARN] slumbot-analyze failed u{upd} rc={ap.returncode}: "
+                    f"{(ap.stderr or ap.stdout).strip()[:300]}",
+                    flush=True,
+                )
+
         # 顺手跑一次快速只读 policy-stats（零外部调用），监控风格是否出现被动坍缩。
         scmd = [
             args.bin,
@@ -218,6 +242,8 @@ def main():
     ap.add_argument("--conv-w2", type=int, default=192)
     ap.add_argument("--conv-w3", type=int, default=384)
     ap.add_argument("--shared-actor", action="store_true")
+    ap.add_argument("--min-hands-ratio", type=float, default=0.9, help="alert if completed hands < hands * ratio")
+    ap.add_argument("--no-dump-facing", action="store_true", help="skip offline slumbot-analyze --dump-facing")
     ap.add_argument("--once", action="store_true", help="run a single eval immediately and exit")
     args = ap.parse_args()
 
