@@ -1965,28 +1965,7 @@ int cmdTrain(int argc, char** argv) {
                 };
                 constexpr double kEloK = 16.0;
                 constexpr double kEloScale = 400.0;
-                auto playPair = [&](int a, int b) {
-                    texas::nn::Actor A[2], B[2];
-                    pairActors(a, b, A, B);
-                    const uint64_t seed =
-                        97531ULL + static_cast<uint64_t>(u) * 1000003ULL +
-                        static_cast<uint64_t>(a) * 100003ULL +
-                        static_cast<uint64_t>(b);
-                    const texas::EvalResult rr =
-                        texas::evalMatch(A, B, leagueRrHands, seed);
-                    double score = 0.5 + rr.chipsPerHand /
-                                             (2.0 * double(texas::kBigBlind) *
-                                              leagueEloScaleBb);
-                    score = std::min(1.0, std::max(0.0, score));
-                    const double ra = rating[static_cast<size_t>(a)];
-                    const double rb = rating[static_cast<size_t>(b)];
-                    const double ea =
-                        1.0 / (1.0 + std::pow(10.0, (rb - ra) / kEloScale));
-                    const double eb =
-                        1.0 / (1.0 + std::pow(10.0, (ra - rb) / kEloScale));
-                    rating[static_cast<size_t>(a)] = ra + kEloK * (score - ea);
-                    rating[static_cast<size_t>(b)] = rb + kEloK * ((1.0 - score) - eb);
-                };
+                std::vector<std::pair<int, int>> leaguePairs;
                 if (leagueVsMainOnly) {
                     std::vector<std::pair<int, int>> histPairs;
                     const int nHist = nMem - 1;
@@ -2007,17 +1986,73 @@ int cmdTrain(int argc, char** argv) {
                     }
                     std::printf("         [league] vs-main: %d 成员（主策略全打 + %zu 对历史校准，%d 手/对）\n",
                                 nMem, histPairs.size(), leagueRrHands);
-                    for (int b = 1; b < nMem; ++b) playPair(0, b);
-                    for (const auto& [a, b] : histPairs) playPair(a, b);
+                    leaguePairs.reserve(static_cast<size_t>(nMem - 1) + histPairs.size());
+                    for (int b = 1; b < nMem; ++b) leaguePairs.emplace_back(0, b);
+                    for (const auto& p : histPairs) leaguePairs.push_back(p);
                 } else {
                     std::printf("         [league] rr: %d 成员全池循环赛（%d 手/对）\n", nMem,
                                 leagueRrHands);
+                    leaguePairs.reserve(static_cast<size_t>(nMem * (nMem - 1) / 2));
                     for (int a = 0; a < nMem; ++a) {
                         for (int b = a + 1; b < nMem; ++b) {
-                            playPair(a, b);
+                            leaguePairs.emplace_back(a, b);
                         }
                     }
                 }
+                const auto tLeague0 = std::chrono::steady_clock::now();
+                std::vector<double> pairChips(leaguePairs.size(), 0.0);
+                const int hwConc = static_cast<int>(std::thread::hardware_concurrency());
+                const int maxLeagueThreads = std::max(1, std::min(hwConc > 0 ? hwConc : 1, 8));
+                const int leagueThreads =
+                    std::max(1, std::min(static_cast<int>(leaguePairs.size()), maxLeagueThreads));
+                auto evalOnePair = [&](size_t idx) {
+                    const auto [a, b] = leaguePairs[idx];
+                    texas::nn::Actor A[2], B[2];
+                    pairActors(a, b, A, B);
+                    const uint64_t seed =
+                        97531ULL + static_cast<uint64_t>(u) * 1000003ULL +
+                        static_cast<uint64_t>(a) * 100003ULL +
+                        static_cast<uint64_t>(b);
+                    const texas::EvalResult rr =
+                        texas::evalMatch(A, B, leagueRrHands, seed);
+                    pairChips[idx] = rr.chipsPerHand;
+                };
+                if (leagueThreads == 1) {
+                    for (size_t idx = 0; idx < leaguePairs.size(); ++idx) evalOnePair(idx);
+                } else {
+                    std::atomic<size_t> nextPair{0};
+                    std::vector<std::thread> lThreads;
+                    lThreads.reserve(static_cast<size_t>(leagueThreads));
+                    for (int t = 0; t < leagueThreads; ++t) {
+                        lThreads.emplace_back([&]() {
+                            while (true) {
+                                const size_t idx = nextPair.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= leaguePairs.size()) break;
+                                evalOnePair(idx);
+                            }
+                        });
+                    }
+                    for (std::thread& th : lThreads) th.join();
+                }
+                // 按固定顺序回写 ELO，结果与单线程完全一致。
+                for (size_t idx = 0; idx < leaguePairs.size(); ++idx) {
+                    const auto [a, b] = leaguePairs[idx];
+                    double score = 0.5 + pairChips[idx] /
+                                             (2.0 * double(texas::kBigBlind) *
+                                              leagueEloScaleBb);
+                    score = std::min(1.0, std::max(0.0, score));
+                    const double ra = rating[static_cast<size_t>(a)];
+                    const double rb = rating[static_cast<size_t>(b)];
+                    const double ea =
+                        1.0 / (1.0 + std::pow(10.0, (rb - ra) / kEloScale));
+                    const double eb =
+                        1.0 / (1.0 + std::pow(10.0, (ra - rb) / kEloScale));
+                    rating[static_cast<size_t>(a)] = ra + kEloK * (score - ea);
+                    rating[static_cast<size_t>(b)] = rb + kEloK * ((1.0 - score) - eb);
+                }
+                const double leagueSecs =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - tLeague0)
+                        .count();
                 double meanElo = 0.0;
                 for (double value : rating) meanElo += value;
                 meanElo /= double(rating.size());
@@ -2034,7 +2069,7 @@ int cmdTrain(int argc, char** argv) {
                     if (!sp) continue;
                     std::printf(" u%d=%.0f", sp->update, sp->elo);
                 }
-                std::printf("\n");
+                std::printf(" | t=%.1fs (%d 线程)\n", leagueSecs, leagueThreads);
                 std::fflush(stdout);
             }
 
